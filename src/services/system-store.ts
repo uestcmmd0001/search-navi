@@ -31,6 +31,12 @@ function mapMenu(row: any): MenuRecord {
     resolvedUrl: row.resolved_url,
     iframeUrl: row.iframe_url,
     route: row.route,
+    effectiveUrl: effectiveUrlOf({
+      resolvedUrl: row.resolved_url,
+      iframeUrl: row.iframe_url,
+      url: row.url,
+      route: row.route
+    }),
     selector: row.selector,
     level: row.level,
     orderIndex: row.order_index,
@@ -42,6 +48,22 @@ function mapMenu(row: any): MenuRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
+}
+
+function effectiveUrlOf(input: Pick<MenuCandidate, "resolvedUrl" | "iframeUrl" | "url" | "route">): string | null {
+  return input.resolvedUrl || input.iframeUrl || input.url || input.route || null;
+}
+
+function mergeRawPayload(existing: string | null | undefined, extra: Record<string, unknown>): string {
+  let payload: Record<string, unknown> = {};
+  if (existing) {
+    try {
+      payload = JSON.parse(existing) as Record<string, unknown>;
+    } catch {
+      payload = { raw: existing };
+    }
+  }
+  return JSON.stringify({ ...payload, ...extra });
 }
 
 export class SystemStore {
@@ -95,7 +117,7 @@ export class SystemStore {
 
   finishScanRun(id: number, status: "success" | "failed", errorMessage?: string) {
     db.prepare(
-      "UPDATE scan_runs SET status = ?, error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?"
+      "UPDATE scan_runs SET status = ?, error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'running'"
     ).run(status, errorMessage ?? null, id);
   }
 
@@ -115,6 +137,7 @@ export class SystemStore {
   }
 
   upsertMenu(systemId: number, candidate: MenuCandidate, scanRunId?: number | null): MenuRecord {
+    const candidateForSave = this.inheritPreviousAddresses(systemId, candidate);
     db.prepare(`
       INSERT INTO menu_records (
         system_id, title, nav_path, parent_path, url, resolved_url, iframe_url, route, selector,
@@ -143,27 +166,62 @@ export class SystemStore {
         updated_at = CURRENT_TIMESTAMP
     `).run({
       systemId,
-      title: candidate.title,
-      navPath: candidate.navPath,
-      parentPath: candidate.parentPath ?? null,
-      url: candidate.url ?? null,
-      resolvedUrl: candidate.resolvedUrl ?? null,
-      iframeUrl: candidate.iframeUrl ?? null,
-      route: candidate.route ?? null,
-      selector: candidate.selector ?? null,
-      level: candidate.level,
-      orderIndex: candidate.orderIndex ?? 0,
-      confidence: candidate.confidence,
-      source: candidate.source,
-      openTarget: candidate.openTarget ?? null,
+      title: candidateForSave.title,
+      navPath: candidateForSave.navPath,
+      parentPath: candidateForSave.parentPath ?? null,
+      url: candidateForSave.url ?? null,
+      resolvedUrl: candidateForSave.resolvedUrl ?? null,
+      iframeUrl: candidateForSave.iframeUrl ?? null,
+      route: candidateForSave.route ?? null,
+      selector: candidateForSave.selector ?? null,
+      level: candidateForSave.level,
+      orderIndex: candidateForSave.orderIndex ?? 0,
+      confidence: candidateForSave.confidence,
+      source: candidateForSave.source,
+      openTarget: candidateForSave.openTarget ?? null,
       scanRunId: scanRunId ?? null,
-      rawPayload: candidate.rawPayload ?? null
+      rawPayload: candidateForSave.rawPayload ?? null
     });
 
     const row = db
       .prepare("SELECT * FROM menu_records WHERE system_id = ? AND nav_path = ?")
-      .get(systemId, candidate.navPath);
+      .get(systemId, candidateForSave.navPath);
     return mapMenu(row);
+  }
+
+  private inheritPreviousAddresses(systemId: number, candidate: MenuCandidate): MenuCandidate {
+    const previous = this.findMenuByNavPath(systemId, candidate.navPath);
+    if (!previous) return candidate;
+    const inherited: MenuCandidate = {
+      ...candidate,
+      url: candidate.url || previous.url || null,
+      resolvedUrl: candidate.resolvedUrl || previous.resolvedUrl || null,
+      iframeUrl: candidate.iframeUrl || previous.iframeUrl || null,
+      route: candidate.route || previous.route || null,
+      openTarget: candidate.openTarget || previous.openTarget || null
+    };
+    if (
+      inherited.url === candidate.url &&
+      inherited.resolvedUrl === candidate.resolvedUrl &&
+      inherited.iframeUrl === candidate.iframeUrl &&
+      inherited.route === candidate.route &&
+      inherited.openTarget === candidate.openTarget
+    ) {
+      return candidate;
+    }
+    return {
+      ...inherited,
+      rawPayload: mergeRawPayload(candidate.rawPayload, {
+        inheritedAddress: {
+          fromPreviousRecord: true,
+          previousMenuId: previous.id,
+          inheritedUrl: !candidate.url && Boolean(previous.url),
+          inheritedResolvedUrl: !candidate.resolvedUrl && Boolean(previous.resolvedUrl),
+          inheritedIframeUrl: !candidate.iframeUrl && Boolean(previous.iframeUrl),
+          inheritedRoute: !candidate.route && Boolean(previous.route)
+        }
+      })
+    };
   }
 
   upsertMenus(systemId: number, candidates: MenuCandidate[], scanRunId?: number | null): MenuRecord[] {

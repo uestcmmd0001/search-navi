@@ -9,6 +9,7 @@ import {
 } from "../types/domain.js";
 import { SafetyPolicy } from "./safety-policy.js";
 import { scoreMatch } from "./text-match.js";
+import { BROWSER_ADDRESS_EXTRACTOR_SOURCE, BrowserAddressResult } from "./browser-address-extractor.js";
 
 const ROOT_SELECTOR =
   "nav, aside, header, main, [role='navigation'], [role='menu'], [role='menubar'], [role='tree'], [role='list'], ul, ol, .menu, .nav, .navbar, .sidebar, .sider, .ant-menu, .el-menu, .arco-menu, .layui-nav";
@@ -326,7 +327,8 @@ export class NavigationExtractor {
     maxDepth: number
   ): Promise<MenuCandidate[]> {
     return page.evaluate(
-      ({ configuredSelector, rootSelector, clickableSelector, maxItems, maxDepth }) => {
+      ({ configuredSelector, rootSelector, clickableSelector, maxItems, maxDepth, addressExtractorSource }) => {
+        const extractAddress = eval(addressExtractorSource) as (element: Element) => BrowserAddressResult;
         type RawCandidate = {
           title: string;
           navPath: string;
@@ -427,17 +429,6 @@ export class NavigationExtractor {
           return labels.filter(Boolean).slice(-maxDepth);
         };
 
-        const routeOf = (element: Element): string | null => {
-          return (
-            element.getAttribute("to") ||
-            element.getAttribute("data-route") ||
-            element.getAttribute("data-path") ||
-            element.getAttribute("data-url") ||
-            element.getAttribute("href") ||
-            null
-          );
-        };
-
         const orderOf = (element: Element, root: Element): number => {
           const parent = directMenuParent(element, root);
           return Array.from(parent.parentElement?.children ?? []).indexOf(parent);
@@ -479,8 +470,9 @@ export class NavigationExtractor {
             const parts = pathOf(element, root, title);
             const navPath = parts.join("/");
             const parentPath = parts.length > 1 ? parts.slice(0, -1).join("/") : null;
-            const href = element instanceof HTMLAnchorElement ? element.href : null;
-            const route = routeOf(element);
+            const address = extractAddress(element);
+            const href = address.url;
+            const route = address.route;
             const selector = cssPath(element);
             const key = `${navPath}|${href || route || selector}`;
             if (seen.has(key)) continue;
@@ -506,6 +498,7 @@ export class NavigationExtractor {
                 onclick: element.getAttribute("onclick"),
                 href,
                 route,
+                addressEvidence: address.evidence,
                 discovery: {
                   action: "visible_scan",
                   qualityScore
@@ -522,7 +515,8 @@ export class NavigationExtractor {
         rootSelector: ROOT_SELECTOR,
         clickableSelector: CLICKABLE_SELECTOR,
         maxItems,
-        maxDepth
+        maxDepth,
+        addressExtractorSource: BROWSER_ADDRESS_EXTRACTOR_SOURCE
       }
     );
   }
@@ -608,7 +602,8 @@ export class NavigationExtractor {
     maxDepth: number
   ): Promise<MenuCandidate[]> {
     return page.evaluate(
-      ({ configuredSelector, clickableSelector, triggerSelector, beforeVisibleKeys, beforeContainerKeys, claimedSurfaceKeys, primarySnapshot, parentPath, parentTitle, parentLevel, maxItems, maxDepth }) => {
+      ({ configuredSelector, clickableSelector, triggerSelector, beforeVisibleKeys, beforeContainerKeys, claimedSurfaceKeys, primarySnapshot, parentPath, parentTitle, parentLevel, maxItems, maxDepth, addressExtractorSource }) => {
+        const extractAddress = eval(addressExtractorSource) as (element: Element) => BrowserAddressResult;
         type RawCandidate = {
           title: string;
           navPath: string;
@@ -675,17 +670,6 @@ export class NavigationExtractor {
           const rect = element.getBoundingClientRect();
           const style = window.getComputedStyle(element);
           return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
-        };
-
-        const routeOf = (element: Element): string | null => {
-          return (
-            element.getAttribute("to") ||
-            element.getAttribute("data-route") ||
-            element.getAttribute("data-path") ||
-            element.getAttribute("data-url") ||
-            element.getAttribute("href") ||
-            null
-          );
         };
 
         const qualityOf = (element: Element, title: string, href: string | null, route: string | null): number => {
@@ -964,8 +948,9 @@ export class NavigationExtractor {
           if (isPrimaryNavLeak(element)) continue;
           const title = ownText(element);
           if (!title || title === parentTitle || title.length > 80) continue;
-          const href = element instanceof HTMLAnchorElement ? element.href : null;
-          const route = routeOf(element);
+          const address = extractAddress(element);
+          const href = address.url;
+          const route = address.route;
           if (!href && !route && isPrimaryNavTitle(title)) continue;
           const selector = cssPath(element);
           const surfaceRelation = surfaceByElement.get(element);
@@ -996,6 +981,7 @@ export class NavigationExtractor {
               onclick: element.getAttribute("onclick"),
               href,
               route,
+              addressEvidence: address.evidence,
               discovery: {
                 action: "hover",
                 parentTitle,
@@ -1022,7 +1008,8 @@ export class NavigationExtractor {
         parentLevel: trigger.level,
         claimedSurfaceKeys,
         maxItems,
-        maxDepth
+        maxDepth,
+        addressExtractorSource: BROWSER_ADDRESS_EXTRACTOR_SOURCE
       }
     );
   }

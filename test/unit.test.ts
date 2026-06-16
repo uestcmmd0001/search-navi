@@ -4,10 +4,11 @@ import { chromium } from "playwright";
 import { scoreMatch } from "../src/services/text-match.js";
 import { IntentAnalyzer } from "../src/services/intent-analyzer.js";
 import { OpenAiLlmAnalyzer, HeuristicLlmAnalyzer } from "../src/services/llm-analyzer.js";
-import { buildMenuTree } from "../src/services/system-store.js";
+import { buildMenuTree, SystemStore } from "../src/services/system-store.js";
 import { NavigationExtractor } from "../src/services/navigation-extractor.js";
 import { NavigationScanService } from "../src/services/navigation-scan-service.js";
 import { UrlVerifier } from "../src/services/url-verifier.js";
+import { db, migrate } from "../src/db/database.js";
 import type { SystemRecord, MenuCandidate, MenuRecord, NavigationRootCandidate } from "../src/types/domain.js";
 
 function fakeLlm(opts: { enabled: boolean; reply?: unknown; throws?: boolean }) {
@@ -121,6 +122,49 @@ test("buildMenuTree: 根据 parentPath 构建树并按 orderIndex 排序", () =>
   assert.equal(tree[1].children[0].title, "二级菜单");
 });
 
+test("SystemStore: 本次候选无地址时继承旧地址并返回 effectiveUrl", () => {
+  migrate();
+  const store = new SystemStore();
+  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const system = store.createSystem({
+    name: `地址继承系统_${suffix}`,
+    code: `addr_inherit_${suffix}`,
+    baseUrl: "https://f.example.com",
+    loginType: "none"
+  });
+  try {
+    const first = store.upsertMenu(system.id, {
+      title: "子菜单",
+      navPath: "父菜单/子菜单",
+      parentPath: "父菜单",
+      url: "/static",
+      resolvedUrl: "https://f.example.com/static",
+      route: "/route",
+      level: 2,
+      confidence: 0.8,
+      source: "heuristic"
+    });
+    assert.equal(first.effectiveUrl, "https://f.example.com/static");
+
+    const second = store.upsertMenu(system.id, {
+      title: "子菜单",
+      navPath: "父菜单/子菜单",
+      parentPath: "父菜单",
+      level: 2,
+      confidence: 0.7,
+      source: "heuristic",
+      rawPayload: JSON.stringify({ verification: { verificationReason: "verification_limit_skipped" } })
+    });
+    assert.equal(second.url, "/static");
+    assert.equal(second.resolvedUrl, "https://f.example.com/static");
+    assert.equal(second.route, "/route");
+    assert.equal(second.effectiveUrl, "https://f.example.com/static");
+    assert.match(second.rawPayload ?? "", /inheritedAddress/);
+  } finally {
+    db.prepare("DELETE FROM systems WHERE id = ?").run(system.id);
+  }
+});
+
 test("NavigationExtractor: 生成 navPath 和 parentPath", async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
@@ -142,6 +186,65 @@ test("NavigationExtractor: 生成 navPath 和 parentPath", async () => {
     const item = rows.find((row) => row.title === "二级菜单");
     assert.equal(item?.navPath, "一级菜单/二级菜单");
     assert.equal(item?.parentPath, "一级菜单");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 从菜单容器子孙元素提取地址并区分 url 和 route", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <nav class="top-nav">
+        <ul>
+          <li role="menuitem" id="container-url">
+            <span>容器地址</span>
+            <a href="/inner-url"></a>
+          </li>
+          <li role="menuitem" id="container-route">
+            <span>容器路由</span>
+            <span data-route="/inner-route"></span>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: false });
+    const urlItem = rows.find((row) => row.title === "容器地址");
+    const routeItem = rows.find((row) => row.title === "容器路由");
+    assert.match(urlItem?.url ?? "", /\/inner-url$/);
+    assert.equal(urlItem?.route ?? null, null);
+    assert.equal(routeItem?.url ?? null, null);
+    assert.equal(routeItem?.route, "/inner-route");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 可展开父容器不会继承子菜单地址", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <nav class="top-nav">
+        <ul>
+          <li role="menuitem" aria-haspopup="true" id="parent">
+            <span>父菜单</span>
+            <ul role="menu">
+              <li><a href="/child-url">子菜单</a></li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: false });
+    const parent = rows.find((row) => row.title === "父菜单");
+    const child = rows.find((row) => row.title === "子菜单");
+    assert.equal(parent?.url ?? null, null);
+    assert.equal(parent?.route ?? null, null);
+    assert.match(child?.url ?? "", /\/child-url$/);
   } finally {
     await browser.close();
   }
@@ -493,6 +596,328 @@ test("UrlVerifier: 识别 hash route 和 iframe URL", async () => {
   }
 });
 
+test("UrlVerifier: 无效 href 不会被解析成首页假地址", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`<a id="folder" href="#" aria-haspopup="true">目录</a>`);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "目录",
+      navPath: "目录",
+      selector: "#folder",
+      level: 1,
+      confidence: 0.7,
+      source: "heuristic"
+    });
+    assert.equal(result.verified, false);
+    assert.equal(result.resolvedUrl ?? null, null);
+    const payload = JSON.parse(result.rawPayload ?? "{}");
+    assert.equal(payload.addressEvidence?.nodeKind, "expandable");
+    assert.equal(payload.addressEvidence?.actionKind, "expand_only");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: 母导航点击跳到默认子菜单时记录 default_child", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`<button id="parent" onclick="location.hash='/child'">母菜单</button>`);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(
+      page,
+      systems[0],
+      {
+        title: "母菜单",
+        navPath: "母菜单",
+        selector: "#parent",
+        level: 1,
+        confidence: 0.7,
+        source: "heuristic"
+      },
+      {
+        allCandidates: [
+          {
+            title: "子菜单",
+            navPath: "母菜单/子菜单",
+            parentPath: "母菜单",
+            selector: "#child",
+            level: 2,
+            confidence: 0.7,
+            source: "heuristic"
+          }
+        ]
+      }
+    );
+    assert.equal(result.verified, true);
+    assert.match(result.resolvedUrl ?? "", /#\/child$/);
+    const payload = JSON.parse(result.rawPayload ?? "{}");
+    assert.equal(payload.addressEvidence?.actionKind, "default_child");
+    assert.equal(payload.addressEvidence?.defaultChildPath, "母菜单/子菜单");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: 读取 data-href 和 target 作为静态地址证据", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`<button id="open" data-href="/target/page" target="_blank">打开</button>`);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "打开",
+      navPath: "打开",
+      selector: "#open",
+      level: 1,
+      confidence: 0.7,
+      source: "heuristic"
+    });
+    assert.equal(result.verified, true);
+    assert.equal(result.openTarget, "new_page");
+    assert.match(result.resolvedUrl ?? "", /\/target\/page$/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: 验证 hover 子菜单前恢复父导航交互上下文", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`
+      <style>
+        #child { display: none; }
+        #parent:hover + #child { display: inline-block; }
+      </style>
+      <button id="parent">父菜单</button>
+      <a id="child" href="/child-page">子菜单</a>
+    `);
+    await page.mouse.move(600, 400);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "子菜单",
+      navPath: "父菜单/子菜单",
+      parentPath: "父菜单",
+      selector: "#child",
+      level: 2,
+      confidence: 0.7,
+      source: "heuristic",
+      rawPayload: JSON.stringify({
+        discovery: {
+          action: "hover",
+          parentTitle: "父菜单",
+          triggerSelector: "#parent"
+        }
+      })
+    });
+    assert.equal(result.verified, true);
+    assert.match(result.resolvedUrl ?? "", /\/child-page$/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: 节点自身不可点时向内找可点子元素并解析地址", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    // 母导航 hover 弹出子菜单；子菜单显示节点是 li[role=menuitem]，自身无地址、不可点，
+    // 真实可点目标是其内部的 <a href>（很多组件库就是这种结构）。
+    await page.setContent(`
+      <style>
+        #popup { display: none; }
+        #trigger:hover + #popup { display: block; }
+      </style>
+      <button id="trigger">父菜单</button>
+      <ul id="popup">
+        <li role="menuitem" id="leaf"><a href="/inner-page">通讯录</a></li>
+      </ul>
+    `);
+    await page.mouse.move(600, 400);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "通讯录",
+      navPath: "父菜单/通讯录",
+      parentPath: "父菜单",
+      selector: "#leaf",
+      level: 2,
+      confidence: 0.6,
+      source: "heuristic",
+      rawPayload: JSON.stringify({
+        discovery: { action: "hover", parentTitle: "父菜单", triggerSelector: "#trigger" }
+      })
+    });
+    assert.equal(result.verified, true);
+    assert.match(result.resolvedUrl ?? "", /\/inner-page$/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: 静态读取容器子孙地址并写入 resolvedUrl", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`<li role="menuitem" id="leaf"><span>通讯录</span><a href="/inner-page"></a></li>`);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "通讯录",
+      navPath: "通讯录",
+      selector: "#leaf",
+      level: 1,
+      confidence: 0.6,
+      source: "heuristic"
+    });
+    assert.equal(result.verified, true);
+    assert.match(result.url ?? "", /\/inner-page$/);
+    assert.match(result.resolvedUrl ?? "", /\/inner-page$/);
+    assert.equal(result.verificationReason, "candidate_url_present");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: 可展开父容器不会把子菜单地址当作自身地址", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`
+      <li role="menuitem" aria-haspopup="true" id="parent">
+        <span>父菜单</span>
+        <ul role="menu">
+          <li><a href="/child-url">子菜单</a></li>
+        </ul>
+      </li>
+    `);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "父菜单",
+      navPath: "父菜单",
+      selector: "#parent",
+      level: 1,
+      confidence: 0.6,
+      source: "heuristic"
+    });
+    assert.equal(result.url ?? null, null);
+    assert.equal(result.resolvedUrl ?? null, null);
+    assert.equal(result.verified, false);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: selector 失效时记录 click_failed:selector_stale", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`<button id="trigger">父菜单</button>`);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "已消失的子菜单",
+      navPath: "父菜单/已消失的子菜单",
+      parentPath: "父菜单",
+      selector: "#not-there",
+      level: 2,
+      confidence: 0.6,
+      source: "heuristic",
+      rawPayload: JSON.stringify({
+        discovery: { action: "hover", parentTitle: "父菜单", triggerSelector: "#trigger" }
+      })
+    });
+    assert.equal(result.verified, false);
+    assert.equal(result.verificationReason, "click_failed:selector_stale");
+    const payload = JSON.parse(result.rawPayload ?? "{}");
+    assert.equal(payload.addressEvidence?.clickDiagnosis, "selector_stale");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationScanService: 超时 run 不会被后续成功覆盖", async () => {
+  const system = systems[0];
+  const state = { status: "running" as "running" | "failed" | "success" };
+  const scanner = new NavigationScanService(
+    {
+      listSystems: () => [system],
+      getSystemById: () => system,
+      createScanRun: () => ({ id: 104, systemId: system.id, status: "running", startedAt: "" }),
+      getScanRun: () => ({ id: 104, systemId: system.id, status: state.status, startedAt: "" }),
+      finishScanRun: (_id: number, status: "success" | "failed") => {
+        state.status = status;
+      },
+      upsertMenus: () => {
+        throw new Error("should not upsert after timeout");
+      },
+      addAlias: () => undefined
+    } as any,
+    {
+      open: async () => ({ page: {} as any, close: async () => undefined })
+    } as any,
+    { loginIfNeeded: async () => undefined } as any,
+    {
+      getRootCandidates: async () => [],
+      extract: async () => [],
+      chooseRegionRoot: () => null,
+      chooseHeuristicRoot: () => null,
+      enterByText: async () => ({ clicked: true, changed: true, reason: "ok" })
+    } as any,
+    {} as any,
+    {
+      parseScanInstruction: async () => ({
+        systemId: system.id,
+        systemName: system.name,
+        entryText: null,
+        targetNavigation: "navigation",
+        targetRegion: "top_nav",
+        intent: "scan_navigation",
+        source: "llm"
+      }),
+      chooseNavigationRoot: async () => null,
+      generateAliases: async () => [],
+      rerankMenus: async (_target: string, items: MenuCandidate[]) => items
+    } as any
+  );
+
+  const result = await scanner.scanNavigation("scan", { targetRegion: "top_nav", timeoutMs: 1000 });
+  assert.equal(result.status, "failed");
+  assert.equal(state.status, "failed");
+});
+
 test("NavigationExtractor.enterByText: click 成功但页面状态不变时不视为进入成功", async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
@@ -809,6 +1234,119 @@ test("NavigationScanService: 入口点击后无状态变化时失败且不落库
   assert.match(result.status === "failed" ? result.reason : "", /did not produce a verifiable page change/);
   assert.equal(rootCandidatesCalled, false);
   assert.equal(upsertCalled, false);
+});
+
+test("NavigationScanService: 地址验证优先验证叶子子菜单并保留地址证据", async () => {
+  const system = systems[0];
+  const candidates: MenuCandidate[] = [
+    {
+      title: "父菜单",
+      navPath: "父菜单",
+      selector: "#parent",
+      level: 1,
+      orderIndex: 0,
+      confidence: 0.7,
+      source: "heuristic"
+    },
+    {
+      title: "子菜单",
+      navPath: "父菜单/子菜单",
+      parentPath: "父菜单",
+      selector: "#child",
+      level: 2,
+      orderIndex: 1,
+      confidence: 0.7,
+      source: "heuristic"
+    }
+  ];
+  const verifiedTitles: string[] = [];
+  let savedCandidates: MenuCandidate[] = [];
+  const scanner = new NavigationScanService(
+    {
+      listSystems: () => [system],
+      getSystemById: () => system,
+      createScanRun: () => ({ id: 103, systemId: system.id, status: "running", startedAt: "" }),
+      getScanRun: () => ({ id: 103, systemId: system.id, status: "running", startedAt: "" }),
+      finishScanRun: () => undefined,
+      upsertMenus: (_systemId: number, items: MenuCandidate[]) => {
+        savedCandidates = items;
+        return items.map((item, index) =>
+          menuRecord({
+            ...item,
+            id: index + 1,
+            title: item.title,
+            navPath: item.navPath,
+            level: item.level
+          })
+        );
+      },
+      addAlias: () => undefined
+    } as any,
+    {
+      open: async () => ({ page: {} as any, close: async () => undefined })
+    } as any,
+    { loginIfNeeded: async () => undefined } as any,
+    {
+      getRootCandidates: async () => [
+        rootCandidate({
+          index: 0,
+          selector: ".top-nav",
+          textSample: "父菜单 子菜单",
+          itemCount: 2,
+          visibleItemCount: 2,
+          locationHint: "top",
+          layoutHint: "horizontal",
+          roleHint: "nav"
+        })
+      ],
+      chooseRegionRoot: () => ({ selector: ".top-nav" }),
+      chooseHeuristicRoot: () => ({ selector: ".top-nav" }),
+      extract: async () => candidates
+    } as any,
+    {
+      verify: async (_page: unknown, _system: unknown, candidate: MenuCandidate) => {
+        verifiedTitles.push(candidate.title);
+        return {
+          ...candidate,
+          resolvedUrl: "https://f.example.com/child",
+          rawPayload: JSON.stringify({
+            addressEvidence: {
+              nodeKind: "leaf",
+              actionKind: "leaf_page",
+              source: "test"
+            }
+          }),
+          verified: true,
+          verificationReason: "url_changed_after_click"
+        };
+      }
+    } as any,
+    {
+      parseScanInstruction: async () => ({
+        systemId: system.id,
+        systemName: system.name,
+        entryText: null,
+        targetNavigation: "navigation",
+        targetRegion: "top_nav",
+        intent: "scan_navigation",
+        source: "llm"
+      }),
+      chooseNavigationRoot: async () => null,
+      generateAliases: async () => [],
+      rerankMenus: async (_target: string, items: MenuCandidate[]) => items
+    } as any
+  );
+
+  const result = await scanner.scanNavigation("scan", { targetRegion: "top_nav", maxVerifyItems: 1 });
+  assert.equal(result.status, "success");
+  assert.deepEqual(verifiedTitles, ["子菜单"]);
+
+  const parent = savedCandidates.find((item) => item.title === "父菜单");
+  const child = savedCandidates.find((item) => item.title === "子菜单");
+  assert.match(parent?.rawPayload ?? "", /verification_limit_skipped/);
+  const childPayload = JSON.parse(child?.rawPayload ?? "{}");
+  assert.equal(childPayload.addressEvidence?.actionKind, "leaf_page");
+  assert.equal(childPayload.verification?.verificationPriority, "leaf_child");
 });
 
 async function launchBrowser() {

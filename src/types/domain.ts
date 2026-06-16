@@ -43,6 +43,7 @@ export interface MenuRecord extends MenuCandidate {
   systemId: number;
   parentId?: number | null;
   scanRunId?: number | null;
+  effectiveUrl?: string | null;
   lastVerifiedAt?: string | null;
   createdAt: string;
   updatedAt: string;

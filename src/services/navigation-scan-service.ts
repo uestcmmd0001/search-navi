@@ -185,6 +185,18 @@ export class NavigationScanService {
       options.verify === false
         ? candidates.map((candidate) => markUnverified(candidate, "verification_skipped"))
         : await this.verifyCandidates(pageForScan, system, candidates, options.maxVerifyItems ?? DEFAULT_MAX_VERIFY_ITEMS);
+    const currentRun = this.store.getScanRun(scanRunId);
+    if (currentRun?.status !== "running") {
+      return {
+        status: "failed",
+        intent,
+        scanRunId,
+        reason: `scan run is no longer active: ${currentRun?.status ?? "missing"}`,
+        effectiveRegion: effectiveRegion ?? null,
+        ...(entryResult ? { entryResult: this.sanitizeEntryResult(entryResult) } : {}),
+        ...(options.debugRoots ? { rootCandidates: this.sanitizeRootCandidates(rootCandidates) } : {})
+      };
+    }
     const saved = this.store.upsertMenus(system.id, verified, scanRunId);
     for (const menu of saved) {
       const aliases = await this.llmAnalyzer.generateAliases(menu).catch(() => []);
@@ -244,28 +256,77 @@ export class NavigationScanService {
     candidates: MenuCandidate[],
     maxVerifyItems: number
   ): Promise<MenuCandidate[]> {
-    const verified: MenuCandidate[] = [];
     const limit = Math.max(0, maxVerifyItems);
-    for (const candidate of candidates.slice(0, limit)) {
-      const result = await this.urlVerifier.verify(page, system, candidate).catch(() => ({
+    const verificationQueue = buildVerificationQueue(candidates);
+    const selectedIndexes = new Set(verificationQueue.slice(0, limit).map((item) => item.index));
+    const verifiedByIndex = new Map<number, MenuCandidate>();
+
+    for (const { index, candidate, priority } of verificationQueue.slice(0, limit)) {
+      const result = await this.urlVerifier.verify(page, system, candidate, { allCandidates: candidates }).catch(() => ({
         ...candidate,
         verified: false,
         verificationReason: "verify_exception"
       }));
-      verified.push({
+      verifiedByIndex.set(index, {
         ...candidate,
         ...result,
         confidence: result.verified ? Math.max(result.confidence, candidate.confidence) : candidate.confidence,
-        rawPayload: mergeRawPayload(candidate.rawPayload, {
+        rawPayload: mergeRawPayload(result.rawPayload ?? candidate.rawPayload, {
           verified: result.verified,
-          verificationReason: result.verificationReason
+          verificationReason: result.verificationReason,
+          verificationPriority: priority
         })
       });
     }
-    if (candidates.length > limit) {
-      verified.push(...candidates.slice(limit).map((candidate) => markUnverified(candidate, "verification_limit_skipped")));
-    }
-    return verified;
+
+    return candidates.map((candidate, index) =>
+      selectedIndexes.has(index)
+        ? verifiedByIndex.get(index) ?? markUnverified(candidate, "verify_exception")
+        : markUnverified(candidate, "verification_limit_skipped")
+    );
+  }
+}
+
+type VerificationPriority = "leaf_child" | "leaf_root" | "branch_child" | "branch_root";
+
+function buildVerificationQueue(candidates: MenuCandidate[]): Array<{ index: number; candidate: MenuCandidate; priority: VerificationPriority }> {
+  const parentPaths = new Set(candidates.map((candidate) => candidate.parentPath).filter((value): value is string => Boolean(value)));
+  return candidates
+    .map((candidate, index) => ({
+      index,
+      candidate,
+      priority: getVerificationPriority(candidate, parentPaths)
+    }))
+    .sort((a, b) => {
+      const priorityDiff = priorityRank(a.priority) - priorityRank(b.priority);
+      if (priorityDiff !== 0) return priorityDiff;
+      const levelDiff = (b.candidate.level ?? 0) - (a.candidate.level ?? 0);
+      if (levelDiff !== 0) return levelDiff;
+      const orderDiff = (a.candidate.orderIndex ?? a.index) - (b.candidate.orderIndex ?? b.index);
+      if (orderDiff !== 0) return orderDiff;
+      return a.index - b.index;
+    });
+}
+
+function getVerificationPriority(candidate: MenuCandidate, parentPaths: Set<string>): VerificationPriority {
+  const hasChildren = parentPaths.has(candidate.navPath);
+  const isChild = candidate.level > 1 || Boolean(candidate.parentPath);
+  if (isChild && !hasChildren) return "leaf_child";
+  if (!isChild && !hasChildren) return "leaf_root";
+  if (isChild) return "branch_child";
+  return "branch_root";
+}
+
+function priorityRank(priority: VerificationPriority): number {
+  switch (priority) {
+    case "leaf_child":
+      return 0;
+    case "leaf_root":
+      return 1;
+    case "branch_child":
+      return 2;
+    case "branch_root":
+      return 3;
   }
 }
 
