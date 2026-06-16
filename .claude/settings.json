@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm run *)",
+      "Bash(npm test *)",
+      "Bash(node --import tsx --test test/unit.test.ts)",
+      "Bash(echo \"=== build exit: $? ===\")",
+      "Bash(curl -s -m 20 -o /tmp/oai.json -w 'HTTP %{http_code}\\\\n' https://ai.lt4net.org/v1/chat/completions -H 'Authorization: Bearer sk-BjsdE3wwHbknSYqpHbSMmnkWKoSDDJZf5kBFUYyy3Ih3iAeG' -H 'content-type: application/json' -d '{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"reply with the single word ok\"}]}')",
+      "Read(//tmp/**)",
+      "Bash(curl -s -m 20 https://ai.lt4net.org/v1/models -H 'Authorization: Bearer sk-BjsdE3wwHbknSYqpHbSMmnkWKoSDDJZf5kBFUYyy3Ih3iAeG')",
+      "Bash(curl -s -m 20 https://ai.lt4net.org/v1/models -H 'Authorization: Bearer sk-f8n5GM3AzCHvTObfnafX0ew9nFcH6HfASMRbjTGk7zz8Kl6Z')",
+      "Bash(curl -s -m 40 -o /tmp/g.json -w 'HTTP %{http_code}\\\\n' https://ai.lt4net.org/v1/chat/completions -H 'Authorization: Bearer sk-BjsdE3wwHbknSYqpHbSMmnkWKoSDDJZf5kBFUYyy3Ih3iAeG' -H 'content-type: application/json' -d '{\"model\":\"gpt-5.4-mini\",\"temperature\":0,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"return json {\\\\\"ok\\\\\":true}\"}]}')",
+      "Bash(curl -s -m 40 -o /tmp/c.json -w 'HTTP %{http_code}\\\\n' https://ai.lt4net.org/v1/chat/completions -H 'Authorization: Bearer sk-f8n5GM3AzCHvTObfnafX0ew9nFcH6HfASMRbjTGk7zz8Kl6Z' -H 'content-type: application/json' -d '{\"model\":\"claude-haiku-4-5\",\"temperature\":0,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"return json {\\\\\"ok\\\\\":true}\"}]}')",
+      "Bash(curl -s -m 60 -o /tmp/g.json -w 'HTTP %{http_code}\\\\n' https://ai.lt4net.org/v1/chat/completions -H 'Authorization: Bearer sk-BjsdE3wwHbknSYqpHbSMmnkWKoSDDJZf5kBFUYyy3Ih3iAeG' -H 'content-type: application/json' -d '{\"model\":\"gpt-5.5\",\"temperature\":0,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"return json {\\\\\"ok\\\\\":true}\"}]}')",
+      "Bash(curl -s -m 60 -o /tmp/c.json -w 'HTTP %{http_code}\\\\n' https://ai.lt4net.org/v1/chat/completions -H 'Authorization: Bearer sk-f8n5GM3AzCHvTObfnafX0ew9nFcH6HfASMRbjTGk7zz8Kl6Z' -H 'content-type: application/json' -d '{\"model\":\"claude-opus-4-8\",\"temperature\":0,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"return json {\\\\\"ok\\\\\":true}\"}]}')",
+      "Bash(curl -s -m 60 -o /tmp/c1.json -w 'HTTP %{http_code}\\\\n' https://ai.lt4net.org/v1/chat/completions -H 'Authorization: Bearer sk-f8n5GM3AzCHvTObfnafX0ew9nFcH6HfASMRbjTGk7zz8Kl6Z' -H 'content-type: application/json' -d '{\"model\":\"claude-opus-4-8\",\"messages\":[{\"role\":\"user\",\"content\":\"return json {\\\\\"ok\\\\\":true}, only json\"}]}')",
+      "Bash(curl -s -m 60 -o /tmp/c2.json -w 'HTTP %{http_code}\\\\n' https://ai.lt4net.org/v1/messages -H 'x-api-key: sk-f8n5GM3AzCHvTObfnafX0ew9nFcH6HfASMRbjTGk7zz8Kl6Z' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' -d '{\"model\":\"claude-opus-4-8\",\"max_tokens\":100,\"messages\":[{\"role\":\"user\",\"content\":\"return json {\\\\\"ok\\\\\":true}, only json\"}]}')"
+    ]
+  }
+}
