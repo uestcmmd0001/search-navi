@@ -10,6 +10,7 @@ export interface SystemRecord {
   usernameEnv?: string | null;
   passwordEnv?: string | null;
   navRootSelector?: string | null;
+  allowedOrigins?: string[] | null;
   createdAt: string;
   updatedAt: string;
 }

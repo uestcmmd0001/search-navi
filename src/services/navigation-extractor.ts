@@ -533,13 +533,17 @@ export class NavigationExtractor {
       .filter((candidate) => candidate.selector && candidate.level === 1 && !this.safetyPolicy.isDangerousText(candidate.title))
       .slice(0, MAX_EXPAND_TRIGGERS);
     const rows: MenuCandidate[] = [];
+    const queue: MenuCandidate[] = [...triggers];
     const processed = new Set<string>();
     const claimedSurfaces = new Set<string>();
-    for (const trigger of triggers) {
+    for (let queueIndex = 0; queueIndex < queue.length && rows.length < maxItems && processed.size < MAX_EXPAND_TRIGGERS; queueIndex += 1) {
+      const trigger = queue[queueIndex];
       if (!trigger.selector || rows.length >= maxItems) break;
+      if (trigger.level >= maxDepth) continue;
       const triggerIdentity = this.candidateIdentityKey(trigger);
       if (processed.has(triggerIdentity)) continue;
       await this.closeTransientMenus(page);
+      await this.restoreAncestorHoverChain(page, trigger, [...baseCandidates, ...rows]);
       const triggerSelector = trigger.selector;
       const locator = page.locator(triggerSelector).first();
       const before = await this.capturePageState(page).catch(() => null);
@@ -582,11 +586,39 @@ export class NavigationExtractor {
         if (claim) {
           claimedSurfaces.add(claim.key);
         }
+        if (row.selector && row.level < maxDepth && this.isPotentialExpandableCandidate(row)) {
+          queue.push(row);
+        }
       }
       processed.add(triggerIdentity);
     }
     await page.keyboard.press("Escape").catch(() => undefined);
     return rows;
+  }
+
+  private async restoreAncestorHoverChain(page: Page, trigger: MenuCandidate, candidates: MenuCandidate[]): Promise<void> {
+    const ancestorPaths = trigger.navPath
+      .split("/")
+      .slice(0, -1)
+      .map((_, index, parts) => parts.slice(0, index + 1).join("/"));
+    for (const navPath of ancestorPaths) {
+      const ancestor = candidates.find((candidate) => candidate.navPath === navPath && candidate.selector);
+      if (!ancestor?.selector) continue;
+      await page.locator(ancestor.selector).first().hover({ timeout: 900 }).catch(() => undefined);
+      await page.waitForTimeout(120).catch(() => undefined);
+    }
+  }
+
+  private isPotentialExpandableCandidate(candidate: MenuCandidate): boolean {
+    if (!candidate.selector || candidate.url || candidate.route) return false;
+    if (!candidate.rawPayload) return true;
+    try {
+      const payload = JSON.parse(candidate.rawPayload) as { className?: unknown; role?: unknown };
+      const className = typeof payload.className === "string" ? payload.className : "";
+      return /submenu|dropdown|expand/i.test(className) || payload.role === "menuitem";
+    } catch {
+      return true;
+    }
   }
 
   private async collectSubmenuCandidatesForTrigger(

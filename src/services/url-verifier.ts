@@ -9,6 +9,7 @@ const LOAD_STATE_TIMEOUT_MS = 3000;
 const POST_CLICK_SETTLE_MS = 250;
 const CONTEXT_HOVER_TIMEOUT_MS = 1200;
 const CONTEXT_SETTLE_MS = 180;
+const POST_CLICK_RESTORE_TIMEOUT_MS = 1200;
 const CLICK_TARGET_SELECTOR =
   "a[href], button, [role='link'], [role='menuitem'], [role='button'], [data-route], [data-path], [data-url], [data-href], [onclick]";
 // "强可点"目标：真正承载跳转的元素。优先于 li/[role=menuitem] 这类纯容器节点。
@@ -49,6 +50,12 @@ interface InteractionContext {
   action: string | null;
 }
 
+interface NavigationIntent {
+  kind: string;
+  url: string;
+  at: number;
+}
+
 export class UrlVerifier {
   constructor(private readonly safetyPolicy = new SafetyPolicy()) {}
 
@@ -59,6 +66,7 @@ export class UrlVerifier {
     context: UrlVerificationContext = {}
   ): Promise<VerifiedMenuCandidate> {
     await this.ensureBrowserHelpers(page);
+    await this.installNavigationIntentRecorder(page);
     const interactionContext = this.readInteractionContext(candidate);
     await this.restoreInteractionContext(page, interactionContext);
     const fromAttributes = await this.readElementTargets(page, candidate);
@@ -118,8 +126,15 @@ export class UrlVerifier {
     }
 
     const before = await this.snapshot(page);
+    await this.clearNavigationIntents(page);
     await this.restoreInteractionContext(page, interactionContext);
-    const plan = await this.planClick(page, merged.selector);
+    let plan = await this.planClick(page, merged.selector);
+    if (!plan.clickable || !plan.locator) {
+      const recoveredSelector = await this.recoverSelectorByContext(page, merged, interactionContext);
+      if (recoveredSelector) {
+        plan = await this.planClick(page, recoveredSelector);
+      }
+    }
 
     if (!plan.clickable || !plan.locator) {
       await this.clearClickTarget(page, plan.nonce);
@@ -167,6 +182,8 @@ export class UrlVerifier {
     await page.waitForLoadState("domcontentloaded", { timeout: LOAD_STATE_TIMEOUT_MS }).catch(() => undefined);
     await page.waitForTimeout(POST_CLICK_SETTLE_MS);
     const after = await this.snapshot(page);
+    const intents = await this.readNavigationIntents(page, system.baseUrl);
+    const allowedIntent = intents.find((intent) => this.isAllowedUrl(intent.url, system));
 
     if (popup) {
       await popup.waitForLoadState("domcontentloaded", { timeout: 5000 }).catch(() => undefined);
@@ -187,7 +204,23 @@ export class UrlVerifier {
       }
     }
 
+    if (allowedIntent) {
+      await this.restoreAfterNavigation(page, before.pageUrl, after.pageUrl, allowedIntent.url);
+      return {
+        ...merged,
+        resolvedUrl: allowedIntent.url,
+        confidence: Math.max(merged.confidence, 0.86),
+        openTarget: allowedIntent.kind === "window.open" ? "new_page" : "same_page",
+        rawPayload: this.mergeRawPayload(merged.rawPayload, {
+          addressEvidence: this.actionEvidenceForChange(nodeKind, childCandidates, `navigation_intent:${allowedIntent.kind}`, allowedIntent.url)
+        }),
+        verified: true,
+        verificationReason: `navigation_intent:${allowedIntent.kind}`
+      };
+    }
+
     if (this.isMeaningfulUrlChange(before.pageUrl, after.pageUrl) && this.isAllowedUrl(after.pageUrl, system)) {
+      await this.restoreAfterNavigation(page, before.pageUrl, after.pageUrl, after.pageUrl);
       return {
         ...merged,
         resolvedUrl: after.pageUrl,
@@ -298,6 +331,72 @@ export class UrlVerifier {
     const trigger = page.locator(context.triggerSelector).first();
     await trigger.hover({ timeout: CONTEXT_HOVER_TIMEOUT_MS }).catch(() => undefined);
     await page.waitForTimeout(CONTEXT_SETTLE_MS).catch(() => undefined);
+  }
+
+  private async recoverSelectorByContext(
+    page: Page,
+    candidate: MenuCandidate,
+    context: InteractionContext
+  ): Promise<string | null> {
+    if (!candidate.title || this.safetyPolicy.isDangerousText(candidate.title)) {
+      return null;
+    }
+    await this.restoreInteractionContext(page, context);
+    return page
+      .evaluate(
+        ({ title, clickTargetSelector }) => {
+          const normalize = (value: string): string => value.replace(/\s+/g, " ").trim();
+          const targetTitle = normalize(title);
+          const isVisible = (element: Element): boolean => {
+            const rect = element.getBoundingClientRect();
+            const style = window.getComputedStyle(element);
+            return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+          };
+          const textOf = (element: Element): string =>
+            normalize(element.textContent || element.getAttribute("aria-label") || element.getAttribute("title") || "");
+          const cssPath = (element: Element): string => {
+            const parts: string[] = [];
+            let current: Element | null = element;
+            while (current && current !== document.body && parts.length < 8) {
+              const tag = current.tagName.toLowerCase();
+              if (current.id) {
+                parts.unshift(`${tag}#${CSS.escape(current.id)}`);
+                break;
+              }
+              const cls = Array.from(current.classList)
+                .slice(0, 2)
+                .map((name) => `.${CSS.escape(name)}`)
+                .join("");
+              const siblings = Array.from(current.parentElement?.children ?? []).filter(
+                (sibling) => sibling.tagName === current?.tagName
+              );
+              const nth = siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(current) + 1})` : "";
+              parts.unshift(`${tag}${cls}${nth}`);
+              current = current.parentElement;
+            }
+            return parts.join(" > ") || "body";
+          };
+          const candidates = Array.from(document.querySelectorAll(clickTargetSelector))
+            .filter(isVisible)
+            .map((element) => {
+              const text = textOf(element);
+              const exact = text === targetTitle;
+              const contains = text.includes(targetTitle) || targetTitle.includes(text);
+              const rect = element.getBoundingClientRect();
+              const menuDepth = element.closest("ul, ol, [role='menu'], [role='menubar'], [role='list']") ? 1 : 0;
+              return {
+                element,
+                score: (exact ? 100 : contains ? 40 : 0) + menuDepth * 10 - Math.max(0, text.length - targetTitle.length)
+                  - Math.max(0, rect.top < 0 ? 20 : 0)
+              };
+            })
+            .filter((item) => item.score > 0)
+            .sort((a, b) => b.score - a.score);
+          return candidates[0] ? cssPath(candidates[0].element) : null;
+        },
+        { title: candidate.title, clickTargetSelector: CLICK_TARGET_SELECTOR }
+      )
+      .catch(() => null);
   }
 
   /**
@@ -453,6 +552,104 @@ export class UrlVerifier {
         { markerAttr: CLICK_TARGET_ATTR, nonce }
       )
       .catch(() => undefined);
+  }
+
+  private async installNavigationIntentRecorder(page: Page): Promise<void> {
+    await page
+      .evaluate(() => {
+        const global = globalThis as typeof globalThis & {
+          __navIntentInstalled?: boolean;
+          __navIntents?: Array<{ kind: string; url: string; at: number }>;
+        };
+        global.__navIntents = global.__navIntents || [];
+        if (global.__navIntentInstalled) return;
+        global.__navIntentInstalled = true;
+        const record = (kind: string, value: unknown) => {
+          if (typeof value !== "string" || !value.trim()) return;
+          global.__navIntents?.push({ kind, url: value, at: Date.now() });
+        };
+        const originalOpen = window.open.bind(window);
+        window.open = ((url?: string | URL, target?: string, features?: string) => {
+          if (url != null) record("window.open", String(url));
+          return originalOpen(url as string | URL | undefined, target, features);
+        }) as typeof window.open;
+        const originalPushState = history.pushState.bind(history);
+        history.pushState = ((data: unknown, unused: string, url?: string | URL | null) => {
+          if (url != null) record("history.pushState", String(url));
+          return originalPushState(data, unused, url);
+        }) as typeof history.pushState;
+        const originalReplaceState = history.replaceState.bind(history);
+        history.replaceState = ((data: unknown, unused: string, url?: string | URL | null) => {
+          if (url != null) record("history.replaceState", String(url));
+          return originalReplaceState(data, unused, url);
+        }) as typeof history.replaceState;
+        document.addEventListener(
+          "submit",
+          (event) => {
+            const form = event.target instanceof HTMLFormElement ? event.target : null;
+            if (form?.action) record("form.submit", form.action);
+          },
+          true
+        );
+        document.addEventListener(
+          "click",
+          (event) => {
+            const target = event.target instanceof Element ? event.target.closest("a[href]") : null;
+            if (target instanceof HTMLAnchorElement) record("anchor.click", target.href);
+          },
+          true
+        );
+      })
+      .catch(() => undefined);
+  }
+
+  private async clearNavigationIntents(page: Page): Promise<void> {
+    await page
+      .evaluate(() => {
+        (globalThis as typeof globalThis & { __navIntents?: unknown[] }).__navIntents = [];
+      })
+      .catch(() => undefined);
+  }
+
+  private async readNavigationIntents(page: Page, baseUrl: string): Promise<NavigationIntent[]> {
+    return page
+      .evaluate((base) => {
+        const values = ((globalThis as typeof globalThis & { __navIntents?: NavigationIntent[] }).__navIntents || []).slice(-12);
+        return values
+          .map((item) => {
+            try {
+              return { ...item, url: new URL(item.url, base).toString() };
+            } catch {
+              return null;
+            }
+          })
+          .filter((item): item is NavigationIntent => Boolean(item));
+      }, baseUrl)
+      .then((intents) => intents.filter((intent) => this.isMeaningfulIntentUrl(intent.url, baseUrl)))
+      .catch(() => []);
+  }
+
+  private isMeaningfulIntentUrl(url: string, baseUrl: string): boolean {
+    try {
+      const target = new URL(url);
+      const base = new URL(baseUrl);
+      const sameDocument = target.origin === base.origin && target.pathname === base.pathname && target.search === base.search;
+      if (sameDocument && (!target.hash || target.hash === "#")) {
+        return false;
+      }
+      if (sameDocument && target.hash) {
+        return this.isMeaningfulAddress(target.hash);
+      }
+      return this.isMeaningfulAddress(url);
+    } catch {
+      return false;
+    }
+  }
+
+  private async restoreAfterNavigation(page: Page, beforeUrl: string, afterUrl: string, resolvedUrl: string): Promise<void> {
+    if (afterUrl === beforeUrl || resolvedUrl === beforeUrl) return;
+    await page.goto(beforeUrl, { waitUntil: "domcontentloaded", timeout: POST_CLICK_RESTORE_TIMEOUT_MS }).catch(() => undefined);
+    await page.waitForTimeout(CONTEXT_SETTLE_MS).catch(() => undefined);
   }
 
   private async readElementTargets(page: Page, candidate: MenuCandidate): Promise<ElementTargetSnapshot> {
@@ -622,7 +819,8 @@ export class UrlVerifier {
     try {
       const target = new URL(url);
       const base = new URL(system.baseUrl);
-      return target.origin === base.origin;
+      const allowed = new Set([base.origin, ...(system.allowedOrigins ?? []).map((origin) => new URL(origin).origin)]);
+      return allowed.has(target.origin);
     } catch {
       return false;
     }

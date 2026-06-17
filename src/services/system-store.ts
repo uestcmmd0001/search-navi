@@ -13,9 +13,32 @@ function mapSystem(row: any): SystemRecord {
     usernameEnv: row.username_env,
     passwordEnv: row.password_env,
     navRootSelector: row.nav_root_selector,
+    allowedOrigins: parseAllowedOrigins(row.allowed_origins),
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
+}
+
+function parseAllowedOrigins(value: unknown): string[] | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+    }
+  } catch {
+    return value
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return null;
+}
+
+function serializeAllowedOrigins(value?: string[] | null): string | null {
+  if (!value || value.length === 0) return null;
+  const origins = Array.from(new Set(value.map((item) => item.trim()).filter(Boolean)));
+  return origins.length > 0 ? JSON.stringify(origins) : null;
 }
 
 function mapMenu(row: any): MenuRecord {
@@ -76,10 +99,11 @@ export class SystemStore {
     usernameEnv?: string;
     passwordEnv?: string;
     navRootSelector?: string;
+    allowedOrigins?: string[];
   }): SystemRecord {
     const statement = db.prepare(`
-      INSERT INTO systems (name, code, base_url, login_url, login_type, username_env, password_env, nav_root_selector)
-      VALUES (@name, @code, @baseUrl, @loginUrl, @loginType, @usernameEnv, @passwordEnv, @navRootSelector)
+      INSERT INTO systems (name, code, base_url, login_url, login_type, username_env, password_env, nav_root_selector, allowed_origins)
+      VALUES (@name, @code, @baseUrl, @loginUrl, @loginType, @usernameEnv, @passwordEnv, @navRootSelector, @allowedOrigins)
     `);
     const result = statement.run({
       ...input,
@@ -87,7 +111,8 @@ export class SystemStore {
       loginType: input.loginType ?? "none",
       usernameEnv: input.usernameEnv ?? null,
       passwordEnv: input.passwordEnv ?? null,
-      navRootSelector: input.navRootSelector ?? null
+      navRootSelector: input.navRootSelector ?? null,
+      allowedOrigins: serializeAllowedOrigins(input.allowedOrigins)
     });
     return this.getSystemById(Number(result.lastInsertRowid))!;
   }

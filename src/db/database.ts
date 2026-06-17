@@ -87,6 +87,7 @@ export function migrate() {
   addColumnIfMissing("menu_records", "order_index", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing("menu_records", "scan_run_id", "INTEGER");
   addColumnIfMissing("menu_records", "raw_payload", "TEXT");
+  addColumnIfMissing("systems", "allowed_origins", "TEXT");
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_menu_records_system_parent
       ON menu_records(system_id, parent_path, order_index);

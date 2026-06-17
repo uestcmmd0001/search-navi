@@ -286,6 +286,44 @@ test("NavigationExtractor: hover 展开后采集子菜单并生成父子路径",
   }
 });
 
+test("NavigationExtractor: 递归展开二级菜单并采集三级叶子", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2, .level3 { display: none; position: absolute; top: 40px; left: 0; }
+        .root:hover > .level2 { display: block; }
+        .branch:hover > .level3 { display: block; left: 140px; top: 0; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root" role="menuitem">
+            <span>一级菜单</span>
+            <ul class="level2" role="menu">
+              <li class="branch" role="menuitem">
+                <span>二级分组</span>
+                <ul class="level3" role="menu">
+                  <li><a href="/third-a">三级菜单A</a></li>
+                  <li><a href="/third-b">三级菜单B</a></li>
+                </ul>
+              </li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    const third = rows.find((row) => row.title === "三级菜单A");
+    assert.equal(third?.navPath, "一级菜单/二级分组/三级菜单A");
+    assert.equal(third?.parentPath, "一级菜单/二级分组");
+    assert.match(third?.url ?? "", /\/third-a$/);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("NavigationExtractor: hover 后挂到 body 的 popup 菜单按交互关系归属", async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
@@ -695,6 +733,35 @@ test("UrlVerifier: 读取 data-href 和 target 作为静态地址证据", async 
   }
 });
 
+test("UrlVerifier: 允许配置外部 origin 并捕获点击导航意图", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.route("http://external.example.test/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body>external</body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`<button id="external" onclick="location.href='http://external.example.test/app'">外部系统</button>`);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, { ...systems[0], allowedOrigins: ["http://external.example.test"] }, {
+      title: "外部系统",
+      navPath: "外部系统",
+      selector: "#external",
+      level: 1,
+      confidence: 0.7,
+      source: "heuristic"
+    });
+    assert.equal(result.verified, true);
+    assert.equal(result.resolvedUrl, "http://external.example.test/app");
+    assert.match(result.verificationReason, /navigation_intent|url_changed_after_click/);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("UrlVerifier: 验证 hover 子菜单前恢复父导航交互上下文", async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
@@ -863,6 +930,49 @@ test("UrlVerifier: selector 失效时记录 click_failed:selector_stale", async 
     assert.equal(result.verificationReason, "click_failed:selector_stale");
     const payload = JSON.parse(result.rawPayload ?? "{}");
     assert.equal(payload.addressEvidence?.clickDiagnosis, "selector_stale");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: selector 失效时按标题在恢复的弹层中重定位", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`
+      <button id="trigger" onmouseenter="window.showMenu()">父菜单</button>
+      <script>
+        window.showMenu = function () {
+          let menu = document.querySelector('#popup');
+          if (!menu) {
+            menu = document.createElement('ul');
+            menu.id = 'popup';
+            menu.setAttribute('role', 'menu');
+            menu.innerHTML = '<li role="menuitem" id="new-leaf" onclick="location.hash=\\'/portal-5829\\'">京诚门户</li>';
+            document.body.appendChild(menu);
+          }
+        };
+      </script>
+    `);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "京诚门户",
+      navPath: "我的门户/京诚门户",
+      parentPath: "我的门户",
+      selector: "#stale-leaf",
+      level: 2,
+      confidence: 0.6,
+      source: "heuristic",
+      rawPayload: JSON.stringify({
+        discovery: { action: "hover", parentTitle: "父菜单", triggerSelector: "#trigger" }
+      })
+    });
+    assert.equal(result.verified, true);
+    assert.match(result.resolvedUrl ?? "", /#\/portal-5829$/);
   } finally {
     await browser.close();
   }

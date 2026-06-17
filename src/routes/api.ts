@@ -21,7 +21,8 @@ export async function registerApiRoutes(app: FastifyInstance) {
         loginType: z.enum(["none", "password", "manual_session"]).default("none"),
         usernameEnv: z.string().optional(),
         passwordEnv: z.string().optional(),
-        navRootSelector: z.string().optional()
+        navRootSelector: z.string().optional(),
+        allowedOrigins: z.array(z.string().url()).optional()
       })
       .parse(request.body);
 
