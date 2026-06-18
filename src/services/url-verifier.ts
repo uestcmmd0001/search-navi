@@ -68,7 +68,7 @@ export class UrlVerifier {
     await this.ensureBrowserHelpers(page);
     await this.installNavigationIntentRecorder(page);
     const interactionContext = this.readInteractionContext(candidate);
-    await this.restoreInteractionContext(page, interactionContext);
+    await this.restoreInteractionContext(page, interactionContext, candidate, context.allCandidates ?? []);
     const fromAttributes = await this.readElementTargets(page, candidate);
     const childCandidates = this.findChildren(candidate, context.allCandidates ?? []);
     const hasChildren = childCandidates.length > 0;
@@ -127,10 +127,10 @@ export class UrlVerifier {
 
     const before = await this.snapshot(page);
     await this.clearNavigationIntents(page);
-    await this.restoreInteractionContext(page, interactionContext);
+    await this.restoreInteractionContext(page, interactionContext, candidate, context.allCandidates ?? []);
     let plan = await this.planClick(page, merged.selector);
     if (!plan.clickable || !plan.locator) {
-      const recoveredSelector = await this.recoverSelectorByContext(page, merged, interactionContext);
+      const recoveredSelector = await this.recoverSelectorByContext(page, merged, interactionContext, context.allCandidates ?? []);
       if (recoveredSelector) {
         plan = await this.planClick(page, recoveredSelector);
       }
@@ -324,24 +324,50 @@ export class UrlVerifier {
     }
   }
 
-  private async restoreInteractionContext(page: Page, context: InteractionContext): Promise<void> {
-    if (!context.triggerSelector || this.safetyPolicy.isDangerousText(context.triggerTitle)) {
-      return;
+  private async restoreInteractionContext(
+    page: Page,
+    context: InteractionContext,
+    candidate?: MenuCandidate,
+    allCandidates: MenuCandidate[] = []
+  ): Promise<void> {
+    const selectors = this.buildAncestorHoverSelectors(candidate, allCandidates);
+    if (context.triggerSelector && !selectors.includes(context.triggerSelector)) {
+      selectors.push(context.triggerSelector);
     }
-    const trigger = page.locator(context.triggerSelector).first();
-    await trigger.hover({ timeout: CONTEXT_HOVER_TIMEOUT_MS }).catch(() => undefined);
-    await page.waitForTimeout(CONTEXT_SETTLE_MS).catch(() => undefined);
+    for (const selector of selectors) {
+      const trigger = page.locator(selector).first();
+      await trigger.scrollIntoViewIfNeeded({ timeout: CONTEXT_HOVER_TIMEOUT_MS }).catch(() => undefined);
+      await trigger.hover({ timeout: CONTEXT_HOVER_TIMEOUT_MS }).catch(() => undefined);
+      await page.waitForTimeout(CONTEXT_SETTLE_MS).catch(() => undefined);
+    }
+  }
+
+  private buildAncestorHoverSelectors(candidate?: MenuCandidate, allCandidates: MenuCandidate[] = []): string[] {
+    if (!candidate?.navPath) return [];
+    const ancestorPaths = candidate.navPath
+      .split("/")
+      .slice(0, -1)
+      .map((_, index, parts) => parts.slice(0, index + 1).join("/"));
+    const byPath = new Map(allCandidates.map((item) => [item.navPath, item]));
+    const selectors: string[] = [];
+    for (const path of ancestorPaths) {
+      const ancestor = byPath.get(path);
+      if (!ancestor?.selector || this.safetyPolicy.isDangerousText(ancestor.title)) continue;
+      if (!selectors.includes(ancestor.selector)) selectors.push(ancestor.selector);
+    }
+    return selectors;
   }
 
   private async recoverSelectorByContext(
     page: Page,
     candidate: MenuCandidate,
-    context: InteractionContext
+    context: InteractionContext,
+    allCandidates: MenuCandidate[] = []
   ): Promise<string | null> {
     if (!candidate.title || this.safetyPolicy.isDangerousText(candidate.title)) {
       return null;
     }
-    await this.restoreInteractionContext(page, context);
+    await this.restoreInteractionContext(page, context, candidate, allCandidates);
     return page
       .evaluate(
         ({ title, clickTargetSelector }) => {

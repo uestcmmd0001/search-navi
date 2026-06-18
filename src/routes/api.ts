@@ -8,6 +8,22 @@ const store = new SystemStore();
 const discovery = new MenuDiscoveryService(store);
 const scanner = new NavigationScanService(store);
 
+export const navigationScanQuerySchema = z.object({
+  command: z.string().min(1),
+  verify: z.boolean().optional(),
+  maxVerifyItems: z.number().int().min(0).max(300).optional(),
+  maxItems: z.number().int().min(1).max(1000).optional(),
+  maxDepth: z.number().int().min(1).max(8).optional(),
+  maxExpandTriggers: z.number().int().min(1).max(240).optional(),
+  maxBranchExpandTriggers: z.number().int().min(1).max(80).optional(),
+  expandMenus: z.boolean().optional(),
+  skipEntry: z.boolean().optional(),
+  scanMode: z.enum(["navigation", "snapshot"]).optional(),
+  targetRegion: z.enum(["top_nav", "quick_entry", "side_nav", "main_menu", "all_visible"]).optional(),
+  timeoutMs: z.number().int().min(5000).max(3600000).optional(),
+  debugRoots: z.boolean().optional()
+});
+
 export async function registerApiRoutes(app: FastifyInstance) {
   app.get("/health", async () => ({ ok: true }));
 
@@ -47,23 +63,7 @@ export async function registerApiRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/navigation-scan/query", async (request, reply) => {
-    const body = z
-      .object({
-        command: z.string().min(1),
-        verify: z.boolean().optional(),
-        maxVerifyItems: z.number().int().min(0).max(200).optional(),
-        maxItems: z.number().int().min(1).max(1000).optional(),
-        maxDepth: z.number().int().min(1).max(8).optional(),
-        maxExpandTriggers: z.number().int().min(1).max(240).optional(),
-        maxBranchExpandTriggers: z.number().int().min(1).max(80).optional(),
-        expandMenus: z.boolean().optional(),
-        skipEntry: z.boolean().optional(),
-        scanMode: z.enum(["navigation", "snapshot"]).optional(),
-        targetRegion: z.enum(["top_nav", "quick_entry", "side_nav", "main_menu", "all_visible"]).optional(),
-        timeoutMs: z.number().int().min(5000).max(300000).optional(),
-        debugRoots: z.boolean().optional()
-      })
-      .parse(request.body);
+    const body = navigationScanQuerySchema.parse(request.body);
 
     const result = await scanner.scanNavigation(body.command, {
       verify: body.verify,

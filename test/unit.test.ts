@@ -13,6 +13,7 @@ import { UrlVerifier } from "../src/services/url-verifier.js";
 import { LoginHandler } from "../src/services/login-handler.js";
 import { BROWSER_ADDRESS_EXTRACTOR_SOURCE } from "../src/services/browser-address-extractor.js";
 import { compareNavigationStructures } from "../src/services/navigation-truth-diff.js";
+import { navigationScanQuerySchema } from "../src/routes/api.js";
 import { db, migrate } from "../src/db/database.js";
 import type { SystemRecord, MenuCandidate, MenuRecord, NavigationRootCandidate } from "../src/types/domain.js";
 
@@ -147,6 +148,40 @@ test("compareNavigationStructures: 输出误报漏采归属错和 selector 串�
   assert.deepEqual(diff.missingPaths, ["母A/子A", "母B", "母B/子B"]);
   assert.deepEqual(diff.titlePathMismatches.map((item) => item.title), ["子A", "子B"]);
   assert.deepEqual(diff.selectorPathConflicts.map((item) => item.selector), ["#a-child", "#same-selector"]);
+});
+
+test("navigationScanQuerySchema: 地址验证数量最多允许 300 个", () => {
+  assert.equal(
+    navigationScanQuerySchema.safeParse({
+      command: "scan",
+      maxVerifyItems: 300
+    }).success,
+    true
+  );
+  assert.equal(
+    navigationScanQuerySchema.safeParse({
+      command: "scan",
+      maxVerifyItems: 301
+    }).success,
+    false
+  );
+});
+
+test("navigationScanQuerySchema: 扫描超时最多允许 60 分钟", () => {
+  assert.equal(
+    navigationScanQuerySchema.safeParse({
+      command: "scan",
+      timeoutMs: 3600000
+    }).success,
+    true
+  );
+  assert.equal(
+    navigationScanQuerySchema.safeParse({
+      command: "scan",
+      timeoutMs: 3600001
+    }).success,
+    false
+  );
 });
 
 test("MenuBranchTraverser: 深度优先递归当前分支再处理同级分支", async () => {
@@ -1778,6 +1813,113 @@ test("UrlVerifier: 验证 hover 子菜单前恢复父导航交互上下文", asy
     });
     assert.equal(result.verified, true);
     assert.match(result.resolvedUrl ?? "", /\/child-page$/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: 导航标题包含动作词但不是短动作按钮时仍可验证地址", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`<button id="review" onclick="history.pushState({}, '', '/contract-review')">合同审查审批</button>`);
+    const verifier = new UrlVerifier();
+    const result = await verifier.verify(page, systems[0], {
+      title: "合同审查审批",
+      navPath: "营销管理/合同审查审批",
+      parentPath: "营销管理",
+      selector: "#review",
+      level: 2,
+      confidence: 0.7,
+      source: "heuristic"
+    });
+    assert.equal(result.verified, true);
+    assert.match(result.resolvedUrl ?? "", /\/contract-review$/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("UrlVerifier: 验证深层 hover 菜单前恢复完整祖先链", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.route("https://f.example.com/**", async (route) => {
+      await route.fulfill({ status: 200, body: "<html><body></body></html>", contentType: "text/html" });
+    });
+    await page.goto("https://f.example.com/");
+    await page.setContent(`
+      <style>
+        #branch, #leaf { display: none; }
+        #root:hover #branch { display: inline-block; }
+        #branch:hover #leaf { display: inline-block; }
+      </style>
+      <div id="root">
+        <button>一级</button>
+        <div id="branch">
+          <button>二级</button>
+          <button id="leaf">三级</button>
+        </div>
+      </div>
+    `);
+    await page.evaluate(() => {
+      document.getElementById("leaf")?.addEventListener("click", () => {
+        history.pushState({}, "", "/deep-page");
+      });
+    });
+    await page.mouse.move(600, 400);
+    const verifier = new UrlVerifier();
+    const root = {
+      title: "一级",
+      navPath: "一级",
+      selector: "#root",
+      level: 1,
+      confidence: 0.7,
+      source: "heuristic" as const
+    };
+    const branch = {
+      title: "二级",
+      navPath: "一级/二级",
+      parentPath: "一级",
+      selector: "#branch",
+      level: 2,
+      confidence: 0.7,
+      source: "heuristic" as const,
+      rawPayload: JSON.stringify({
+        discovery: {
+          action: "hover",
+          parentTitle: "一级",
+          triggerSelector: "#root"
+        }
+      })
+    };
+    const result = await verifier.verify(
+      page,
+      systems[0],
+      {
+        title: "三级",
+        navPath: "一级/二级/三级",
+        parentPath: "一级/二级",
+        selector: "#leaf",
+        level: 3,
+        confidence: 0.7,
+        source: "heuristic",
+        rawPayload: JSON.stringify({
+          discovery: {
+            action: "hover",
+            parentTitle: "二级",
+            triggerSelector: "#branch"
+          }
+        })
+      },
+      { allCandidates: [root, branch] }
+    );
+    assert.equal(result.verified, true);
+    assert.match(result.resolvedUrl ?? "", /\/deep-page$/);
   } finally {
     await browser.close();
   }
