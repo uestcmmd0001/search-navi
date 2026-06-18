@@ -14,6 +14,9 @@ export interface NavigationScanOptions {
   verify?: boolean;
   maxVerifyItems?: number;
   maxItems?: number;
+  maxDepth?: number;
+  maxExpandTriggers?: number;
+  maxBranchExpandTriggers?: number;
   expandMenus?: boolean;
   skipEntry?: boolean;
   scanMode?: "navigation" | "snapshot";
@@ -174,6 +177,9 @@ export class NavigationScanService {
     const candidates = await this.navigationExtractor.extract(pageForScan, system, selectedRoot, {
       expandMenus: options.expandMenus ?? (options.verify !== false && options.scanMode !== "snapshot"),
       maxItems: options.maxItems ?? (options.verify === false || options.scanMode === "snapshot" ? 80 : undefined),
+      maxDepth: options.maxDepth,
+      maxExpandTriggers: options.maxExpandTriggers,
+      maxBranchExpandTriggers: options.maxBranchExpandTriggers,
       targetRegion: effectiveRegion
     });
     if (candidates.length === 0) {

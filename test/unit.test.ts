@@ -6,8 +6,12 @@ import { IntentAnalyzer } from "../src/services/intent-analyzer.js";
 import { OpenAiLlmAnalyzer, HeuristicLlmAnalyzer } from "../src/services/llm-analyzer.js";
 import { buildMenuTree, SystemStore } from "../src/services/system-store.js";
 import { NavigationExtractor } from "../src/services/navigation-extractor.js";
+import { MenuBranchTraverser } from "../src/services/menu-branch-traverser.js";
 import { NavigationScanService } from "../src/services/navigation-scan-service.js";
 import { UrlVerifier } from "../src/services/url-verifier.js";
+import { LoginHandler } from "../src/services/login-handler.js";
+import { BROWSER_ADDRESS_EXTRACTOR_SOURCE } from "../src/services/browser-address-extractor.js";
+import { compareNavigationStructures } from "../src/services/navigation-truth-diff.js";
 import { db, migrate } from "../src/db/database.js";
 import type { SystemRecord, MenuCandidate, MenuRecord, NavigationRootCandidate } from "../src/types/domain.js";
 
@@ -122,6 +126,345 @@ test("buildMenuTree: 根据 parentPath 构建树并按 orderIndex 排序", () =>
   assert.equal(tree[1].children[0].title, "二级菜单");
 });
 
+test("compareNavigationStructures: 输出误报漏采归属错和 selector 串分支", () => {
+  const truth = [
+    { title: "母A", navPath: "母A", level: 1, selector: "#a" },
+    { title: "子A", navPath: "母A/子A", parentPath: "母A", level: 2, selector: "#a-child" },
+    { title: "母B", navPath: "母B", level: 1, selector: "#b" },
+    { title: "子B", navPath: "母B/子B", parentPath: "母B", level: 2, selector: "#same-selector" }
+  ];
+  const actual = [
+    { title: "母A", navPath: "母A", level: 1, selector: "#a" },
+    { title: "子A", navPath: "母B/子A", parentPath: "母B", level: 2, selector: "#a-child" },
+    { title: "误报", navPath: "母A/误报", parentPath: "母A", level: 2, selector: "#extra" },
+    { title: "子B", navPath: "母C/子B", parentPath: "母C", level: 2, selector: "#same-selector" }
+  ];
+
+  const diff = compareNavigationStructures(truth, actual);
+
+  assert.deepEqual(diff.falsePositivePaths, ["母A/误报", "母B/子A", "母C/子B"]);
+  assert.deepEqual(diff.missingPaths, ["母A/子A", "母B", "母B/子B"]);
+  assert.deepEqual(diff.titlePathMismatches.map((item) => item.title), ["子A", "子B"]);
+  assert.deepEqual(diff.selectorPathConflicts.map((item) => item.selector), ["#a-child", "#same-selector"]);
+});
+
+test("MenuBranchTraverser: 深度优先递归当前分支再处理同级分支", async () => {
+  const events: string[] = [];
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "same" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => {
+        events.push("close");
+      },
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        events.push(`submenu:${trigger.title}`);
+        if (trigger.title === "一级A") {
+          return [menuRecordLike("一级A/二级A", "二级A", 2, "#b", { expandable: true })];
+        }
+        if (trigger.title === "二级A") {
+          return [menuRecordLike("一级A/二级A/三级A", "三级A", 3, "#c", { url: "/third-a" })];
+        }
+        if (trigger.title === "一级B") {
+          return [menuRecordLike("一级B/二级B", "二级B", 2, "#d", { url: "/child-b" })];
+        }
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async ({ trigger }) => {
+        events.push(`nearby:${trigger.title}`);
+        return [];
+      }
+    },
+    { maxExpandTriggers: 8 }
+  );
+
+  const result = await traverser.traverse({
+    page: fakeBranchPage(events),
+    selectedRoot: ".top-nav",
+    baseCandidates: [
+      menuRecordLike("一级A", "一级A", 1, "#a"),
+      menuRecordLike("一级B", "一级B", 1, "#x")
+    ],
+    maxItems: 10,
+    maxDepth: 4
+  });
+
+  assert.deepEqual(
+    events.filter((event) => event.startsWith("submenu:")),
+    ["submenu:一级A", "submenu:二级A", "submenu:一级B"]
+  );
+  assert.deepEqual(result.candidates.map((candidate) => candidate.title), ["二级A", "三级A", "二级B"]);
+  assert.equal(result.roots[0].children[0].children[0].candidate.title, "三级A");
+});
+
+test("MenuBranchTraverser: 已存在容器中新变可见的子项会在 nearby fallback 中被采集", async () => {
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "same" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => undefined,
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        if (trigger.title === "一级A" || trigger.title === "二级A") {
+          return [];
+        }
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async ({ trigger }) => {
+        if (trigger.title === "一级A") {
+          return [menuRecordLike("一级A/二级A", "二级A", 2, "#b", { expandable: true })];
+        }
+        if (trigger.title === "二级A") {
+          return [menuRecordLike("一级A/二级A/三级A", "三级A", 3, "#c", { url: "/third-a" })];
+        }
+        return [];
+      }
+    },
+    { maxExpandTriggers: 8 }
+  );
+
+  const result = await traverser.traverse({
+    page: fakeBranchPage(),
+    selectedRoot: ".top-nav",
+    baseCandidates: [menuRecordLike("一级A", "一级A", 1, "#a")],
+    maxItems: 10,
+    maxDepth: 4
+  });
+
+  assert.deepEqual(result.candidates.map((candidate) => candidate.title), ["二级A", "三级A"]);
+  assert.equal(result.roots[0].children[0].candidate.title, "二级A");
+  assert.equal(result.roots[0].children[0].children[0].candidate.title, "三级A");
+});
+
+test("MenuBranchTraverser: 当前分支恢复后不会把同级分支串进来", async () => {
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "same" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => undefined,
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        if (trigger.title === "一级A") {
+          return [menuRecordLike("一级A/子A", "子A", 2, "#b")];
+        }
+        if (trigger.title === "一级B") {
+          return [menuRecordLike("一级B/子B", "子B", 2, "#d")];
+        }
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async () => []
+    },
+    { maxExpandTriggers: 8 }
+  );
+
+  const result = await traverser.traverse({
+    page: fakeBranchPage(),
+    selectedRoot: ".top-nav",
+    baseCandidates: [
+      menuRecordLike("一级A", "一级A", 1, "#a"),
+      menuRecordLike("一级B", "一级B", 1, "#x")
+    ],
+    maxItems: 10,
+    maxDepth: 4
+  });
+
+  assert.ok(result.candidates.some((candidate) => candidate.navPath === "一级A/子A"));
+  assert.ok(result.candidates.some((candidate) => candidate.navPath === "一级B/子B"));
+  assert.ok(!result.candidates.some((candidate) => candidate.navPath === "一级B/子A"));
+});
+
+test("MenuBranchTraverser: 每个一级母导航分支独立使用展开预算", async () => {
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "same" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => undefined,
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        if (trigger.title === "一级A") {
+          return Array.from({ length: 5 }, (_, index) =>
+            menuRecordLike(`一级A/二级A${index}`, `二级A${index}`, 2, `#a-${index}`, { expandable: true })
+          );
+        }
+        if (trigger.title.startsWith("二级A")) {
+          return [];
+        }
+        if (trigger.title === "一级B") {
+          return [menuRecordLike("一级B/二级B", "二级B", 2, "#b-child", { url: "/b-child" })];
+        }
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async () => []
+    },
+    { maxExpandTriggers: 3 }
+  );
+
+  const result = await traverser.traverse({
+    page: fakeBranchPage(),
+    selectedRoot: ".top-nav",
+    baseCandidates: [
+      menuRecordLike("一级A", "一级A", 1, "#a"),
+      menuRecordLike("一级B", "一级B", 1, "#b")
+    ],
+    maxItems: 20,
+    maxDepth: 4
+  });
+
+  assert.ok(result.candidates.some((candidate) => candidate.navPath === "一级B/二级B"));
+});
+
+test("MenuBranchTraverser: 叶子节点不应继续占用展开预算", async () => {
+  const events: string[] = [];
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "same" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => undefined,
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        events.push(`submenu:${trigger.title}`);
+        if (trigger.title === "一级A") {
+          return [menuRecordLike("一级A/二级A", "二级A", 2, "#a", { url: "/leaf" })];
+        }
+        if (trigger.title === "二级A") {
+          return [menuRecordLike("一级A/二级A/三级A", "三级A", 3, "#b", { url: "/third" })];
+        }
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async () => []
+    },
+    { maxExpandTriggers: 8 }
+  );
+
+  await traverser.traverse({
+    page: fakeBranchPage(events),
+    selectedRoot: ".top-nav",
+    baseCandidates: [menuRecordLike("一级A", "一级A", 1, "#a")],
+    maxItems: 10,
+    maxDepth: 4
+  });
+
+  assert.deepEqual(events.filter((event) => event.startsWith("submenu:")), ["submenu:一级A"]);
+});
+
+test("MenuBranchTraverser: 有地址但带展开证据的节点仍应继续递归", async () => {
+  const events: string[] = [];
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "same" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => undefined,
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        events.push(`submenu:${trigger.title}`);
+        if (trigger.title === "一级A") {
+          return [menuRecordLike("一级A/二级A", "二级A", 2, "#branch-link", { url: "/branch", expandable: true })];
+        }
+        if (trigger.title === "二级A") {
+          return [menuRecordLike("一级A/二级A/三级A", "三级A", 3, "#third-a", { url: "/third-a" })];
+        }
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async () => []
+    },
+    { maxExpandTriggers: 8 }
+  );
+
+  const result = await traverser.traverse({
+    page: fakeBranchPage(events),
+    selectedRoot: ".top-nav",
+    baseCandidates: [menuRecordLike("一级A", "一级A", 1, "#root", { expandable: true })],
+    maxItems: 10,
+    maxDepth: 4
+  });
+
+  assert.deepEqual(events.filter((event) => event.startsWith("submenu:")), ["submenu:一级A", "submenu:二级A"]);
+  assert.ok(result.candidates.some((candidate) => candidate.navPath === "一级A/二级A/三级A"));
+});
+
+test("MenuBranchTraverser: nearby fallback 不应把已知菜单元素重新挂到当前父级", async () => {
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "same" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => undefined,
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        if (trigger.title === "一级") {
+          return [
+            menuRecordLike("一级/分组A", "分组A", 2, "#same-known-menu", { expandable: true }),
+            menuRecordLike("一级/分组B", "分组B", 2, "#branch-b", { expandable: true })
+          ];
+        }
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async ({ trigger }) => {
+        if (trigger.title === "分组B") {
+          return [menuRecordLike("一级/分组B/分组A", "分组A", 3, "#same-known-menu", { expandable: true })];
+        }
+        return [];
+      }
+    },
+    { maxExpandTriggers: 8 }
+  );
+
+  const result = await traverser.traverse({
+    page: fakeBranchPage(),
+    selectedRoot: ".top-nav",
+    baseCandidates: [menuRecordLike("一级", "一级", 1, "#root", { expandable: true })],
+    maxItems: 10,
+    maxDepth: 4
+  });
+
+  assert.ok(!result.candidates.some((candidate) => candidate.navPath === "一级/分组B/分组A"));
+});
+
+test("MenuBranchTraverser: submenu 仅返回已知残留元素时应继续尝试 nearby fallback", async () => {
+  const events: string[] = [];
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "changed" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => undefined,
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        events.push(`submenu:${trigger.title}`);
+        if (trigger.title === "一级A") {
+          return [menuRecordLike("一级A/已知子项", "已知子项", 2, "#known-child", { expandable: true })];
+        }
+        if (trigger.title === "一级B") {
+          return [menuRecordLike("一级B/已知子项", "已知子项", 2, "#known-child", { expandable: true })];
+        }
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async ({ trigger }) => {
+        events.push(`nearby:${trigger.title}`);
+        if (trigger.title === "一级B") {
+          return [menuRecordLike("一级B/当前子项", "当前子项", 2, "#current-child", { url: "/current" })];
+        }
+        return [];
+      }
+    },
+    { maxExpandTriggers: 8 }
+  );
+
+  const result = await traverser.traverse({
+    page: fakeBranchPage(),
+    selectedRoot: ".top-nav",
+    baseCandidates: [
+      menuRecordLike("一级A", "一级A", 1, "#a", { expandable: true }),
+      menuRecordLike("一级B", "一级B", 1, "#b", { expandable: true })
+    ],
+    maxItems: 10,
+    maxDepth: 4
+  });
+
+  assert.ok(events.includes("nearby:一级B"));
+  assert.ok(result.candidates.some((candidate) => candidate.navPath === "一级B/当前子项"));
+  assert.ok(!result.candidates.some((candidate) => candidate.navPath === "一级B/已知子项"));
+});
+
 test("SystemStore: 本次候选无地址时继承旧地址并返回 effectiveUrl", () => {
   migrate();
   const store = new SystemStore();
@@ -163,6 +506,65 @@ test("SystemStore: 本次候选无地址时继承旧地址并返回 effectiveUrl
   } finally {
     db.prepare("DELETE FROM systems WHERE id = ?").run(system.id);
   }
+});
+
+test("LoginHandler: SSO 跳转稳定后再填写账号密码", async () => {
+  const previousUser = process.env.TEST_LOGIN_USER;
+  const previousPassword = process.env.TEST_LOGIN_PASSWORD;
+  process.env.TEST_LOGIN_USER = "user1";
+  process.env.TEST_LOGIN_PASSWORD = "pass1";
+  const events: string[] = [];
+  const page = {
+    waitForLoadState: async (state: string) => {
+      events.push(`wait:${state}`);
+    },
+    locator: (selector: string) => ({
+      first: () => {
+        if (selector.includes("password")) {
+          return {
+            fill: async (value: string) => {
+              assert.ok(events.some((event) => event.startsWith("wait:")), "password fill should happen after load wait");
+              events.push(`password:${value}`);
+            }
+          };
+        }
+        if (selector.includes("button") || selector.includes("submit")) {
+          return {
+            click: async () => {
+              events.push("click");
+            }
+          };
+        }
+        return {
+          fill: async (value: string) => {
+            assert.ok(events.some((event) => event.startsWith("wait:")), "username fill should happen after load wait");
+            events.push(`username:${value}`);
+          }
+        };
+      }
+    })
+  } as any;
+
+  try {
+    await new LoginHandler().loginIfNeeded(page, {
+      id: 1,
+      name: "login",
+      code: "login",
+      baseUrl: "https://example.com",
+      loginType: "password",
+      usernameEnv: "TEST_LOGIN_USER",
+      passwordEnv: "TEST_LOGIN_PASSWORD",
+      createdAt: "",
+      updatedAt: ""
+    });
+  } finally {
+    if (previousUser === undefined) delete process.env.TEST_LOGIN_USER;
+    else process.env.TEST_LOGIN_USER = previousUser;
+    if (previousPassword === undefined) delete process.env.TEST_LOGIN_PASSWORD;
+    else process.env.TEST_LOGIN_PASSWORD = previousPassword;
+  }
+
+  assert.deepEqual(events, ["wait:domcontentloaded", "username:user1", "password:pass1", "wait:networkidle", "click"]);
 });
 
 test("NavigationExtractor: 生成 navPath 和 parentPath", async () => {
@@ -217,6 +619,49 @@ test("NavigationExtractor: 从菜单容器子孙元素提取地址并区分 url 
     assert.equal(urlItem?.route ?? null, null);
     assert.equal(routeItem?.url ?? null, null);
     assert.equal(routeItem?.route, "/inner-route");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("browser address extractor: 统一读取静态地址属性且 expandable 父节点不继承子地址", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <nav>
+        <button id="dataHref" data-href="/data-href" target="_blank">Data Href</button>
+        <div id="toRoute" to="/to-route">To Route</div>
+        <div id="dataPath" data-path="/data-path">Data Path</div>
+        <li id="expandable" role="menuitem" aria-haspopup="true">
+          <span>父菜单</span>
+          <ul role="menu"><li><a href="/child-url">子菜单</a></li></ul>
+        </li>
+      </nav>
+    `);
+    await page.evaluate("globalThis.__name = globalThis.__name || ((fn) => fn)");
+    const result = await page.evaluate((source) => {
+      const extractAddress = eval(source) as (element: Element) => {
+        url: string | null;
+        route: string | null;
+        target: string | null;
+        evidence: Record<string, unknown>;
+      };
+      const byId = (id: string) => extractAddress(document.getElementById(id)!);
+      return {
+        dataHref: byId("dataHref"),
+        toRoute: byId("toRoute"),
+        dataPath: byId("dataPath"),
+        expandable: byId("expandable")
+      };
+    }, BROWSER_ADDRESS_EXTRACTOR_SOURCE);
+
+    assert.equal(result.dataHref.url, "/data-href");
+    assert.equal(result.dataHref.target, "_blank");
+    assert.equal(result.toRoute.route, "/to-route");
+    assert.equal(result.dataPath.route, "/data-path");
+    assert.equal(result.expandable.url, null);
+    assert.equal(result.expandable.route, null);
   } finally {
     await browser.close();
   }
@@ -319,6 +764,423 @@ test("NavigationExtractor: 递归展开二级菜单并采集三级叶子", async
     assert.equal(third?.navPath, "一级菜单/二级分组/三级菜单A");
     assert.equal(third?.parentPath, "一级菜单/二级分组");
     assert.match(third?.url ?? "", /\/third-a$/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 递归展开时采集已存在容器中新变为可见的三级项", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2 { display: none; position: absolute; top: 40px; left: 0; }
+        .root:hover > .level2 { display: block; }
+        .third { display: none; margin-left: 24px; }
+        .branch:hover .third { display: block; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root" role="menuitem">
+            <span>一级菜单</span>
+            <ul class="level2" role="menu">
+              <li><a href="/sibling">二级叶子</a></li>
+              <li class="branch pt-menu-submenu" role="menuitem">
+                <span>二级分组</span>
+                <div class="third" role="menuitem"><a href="/inline-third-a">内联三级A</a></div>
+                <div class="third" role="menuitem"><a href="/inline-third-b">内联三级B</a></div>
+              </li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    const third = rows.find((row) => row.title === "内联三级A");
+    assert.equal(third?.navPath, "一级菜单/二级分组/内联三级A");
+    assert.equal(third?.parentPath, "一级菜单/二级分组");
+    assert.match(third?.url ?? "", /\/inline-third-a$/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: top_nav 不应把三级菜单过滤掉", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <nav class="top-nav">
+        <ul role="menu">
+          <li role="menuitem">
+            <span>一级</span>
+            <ul role="menu">
+              <li role="menuitem">
+                <span>二级</span>
+                <ul role="menu">
+                  <li><a href="/third">三级</a></li>
+                </ul>
+              </li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: false, targetRegion: "top_nav" });
+    assert.ok(rows.some((row) => row.title === "三级"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: nearby fallback 不应把轮播数字点位当成菜单", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="nav-item" role="menuitem">
+            <span>一级</span>
+            <ul role="menu">
+              <li><a href="/real">真实菜单</a></li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+      <div class="slick-slider">
+        <ul class="slick-dots">
+          <li><button>1</button></li>
+          <li><button>2</button></li>
+          <li><button>3</button></li>
+        </ul>
+      </div>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.title === "真实菜单"));
+    assert.ok(!rows.some((row) => row.title === "1" || row.title === "2" || row.title === "3"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 工具栏刷新按钮不应被当成导航菜单", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2 { display: none; position: absolute; top: 40px; left: 0; }
+        .root:hover > .level2 { display: block; }
+        .toolbar { display: block; position: absolute; top: 42px; left: 20px; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root pt-menu-submenu" role="menuitem">
+            <span>报表</span>
+            <ul class="level2" role="menu">
+              <li><a href="/real-child">真实子菜单</a></li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+      <div class="toolbar">
+        <button type="button">刷新</button>
+      </div>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.navPath === "报表/真实子菜单"));
+    assert.ok(!rows.some((row) => row.title === "刷新" || row.navPath === "报表/刷新"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 已存在操作工具栏不应因几何贴近被挂成深层子菜单", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2 { display: none; position: absolute; top: 40px; left: 0; }
+        .root:hover > .level2 { display: block; }
+        .optoolbar { display: block; position: absolute; top: 44px; left: 150px; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root pt-menu-submenu" role="menuitem">
+            <span>报表</span>
+            <ul class="level2" role="menu">
+              <li class="branch pt-menu-submenu" role="menuitem">
+                <span>人员状况</span>
+              </li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+      <div class="optoolbar">
+        <ul>
+          <li><button type="button">刷新</button></li>
+          <li><button type="button">更多</button></li>
+        </ul>
+      </div>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(!rows.some((row) => row.navPath === "报表/人员状况/刷新"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 只读导航采集不应过滤包含审批等动作词的菜单标题", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <nav class="top-nav">
+        <ul role="menu">
+          <li><a href="/review">合同审查审批</a></li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: false });
+    assert.ok(rows.some((row) => row.navPath === "合同审查审批"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 大导航中优先递归当前分支避免三级菜单被展开预算挤掉", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const siblingRoots = Array.from({ length: 79 }, (_, index) => `<li class="root sibling-${index}" role="menuitem"><span>同级菜单${index}</span></li>`).join("");
+    await page.setContent(`
+      <style>
+        .level2, .level3 { display: none; position: absolute; top: 40px; left: 0; }
+        .target:hover > .level2 { display: block; }
+        .branch:hover > .level3 { display: block; left: 140px; top: 0; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root target" role="menuitem">
+            <span>目标一级</span>
+            <ul class="level2" role="menu">
+              <li class="branch pt-menu-submenu" role="menuitem">
+                <span>目标二级</span>
+                <ul class="level3" role="menu">
+                  <li><a href="/deep-a">目标三级A</a></li>
+                  <li><a href="/deep-b">目标三级B</a></li>
+                </ul>
+              </li>
+            </ul>
+          </li>
+          ${siblingRoots}
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    const third = rows.find((row) => row.title === "目标三级A");
+    assert.equal(third?.navPath, "目标一级/目标二级/目标三级A");
+    assert.equal(third?.parentPath, "目标一级/目标二级");
+    assert.match(third?.url ?? "", /\/deep-a$/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 普通 menuitem 叶子不会把兄弟项采成假子级", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2 { display: none; position: absolute; top: 40px; left: 0; }
+        .root:hover > .level2 { display: block; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root" role="menuitem">
+            <span>一级菜单</span>
+            <ul class="level2" role="menu">
+              <li class="leaf" role="menuitem"><span>叶子A</span></li>
+              <li class="leaf" role="menuitem"><span>叶子B</span></li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.navPath === "一级菜单/叶子A"));
+    assert.ok(rows.some((row) => row.navPath === "一级菜单/叶子B"));
+    assert.ok(!rows.some((row) => row.navPath === "一级菜单/叶子A/叶子B"));
+    assert.ok(!rows.some((row) => row.navPath === "一级菜单/叶子B/叶子A"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 同名父子不同元素应保留", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2 { display: none; position: absolute; top: 40px; left: 0; }
+        .root:hover > .level2 { display: block; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root" role="menuitem">
+            <span>同名菜单</span>
+            <ul class="level2" role="menu">
+              <li><a href="/same-child">同名菜单</a></li>
+              <li><a href="/other-child">其他菜单</a></li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.navPath === "同名菜单/同名菜单"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 同级同名母导航应在 navPath 中稳定消歧", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2 { display: none; position: absolute; top: 40px; left: 0; }
+        .root { display: inline-block; padding: 8px 16px; }
+        .root:hover > .level2 { display: block; }
+        .second .level2 { left: 120px; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root first pt-menu-submenu" role="menuitem">
+            <span>同名母项</span>
+            <ul class="level2" role="menu">
+              <li><a href="/first-child">第一分支</a></li>
+            </ul>
+          </li>
+          <li class="root second pt-menu-submenu" role="menuitem">
+            <span>同名母项</span>
+            <ul class="level2" role="menu">
+              <li><a href="/second-child">第二分支</a></li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.title === "同名母项" && row.navPath === "同名母项"));
+    assert.ok(rows.some((row) => row.title === "同名母项" && row.navPath === "同名母项[2]"));
+    assert.ok(rows.some((row) => row.navPath === "同名母项/第一分支"));
+    assert.ok(rows.some((row) => row.navPath === "同名母项[2]/第二分支"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 同一元素重复采集不应被同名消歧成重复菜单", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2 { display: none; position: absolute; top: 40px; left: 0; }
+        .root:hover > .level2 { display: block; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root pt-menu-submenu" role="menuitem">
+            <span>一级菜单</span>
+            <ul class="level2" role="menu">
+              <li><a href="/reused-child">重复子项</a></li>
+            </ul>
+          </li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.equal(rows.filter((row) => row.navPath === "一级菜单/重复子项").length, 1);
+    assert.equal(rows.filter((row) => row.navPath === "一级菜单/重复子项[2]").length, 0);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 子菜单标题可与顶部一级同名", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .level2 { display: none; position: absolute; top: 40px; left: 0; }
+        .root:hover > .level2 { display: block; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li class="root" role="menuitem">
+            <span>门户</span>
+            <ul class="level2" role="menu">
+              <li><a href="/sales-under-portal">营销管理</a></li>
+            </ul>
+          </li>
+          <li class="root" role="menuitem"><span>营销管理</span></li>
+        </ul>
+      </nav>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.navPath === "门户/营销管理"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: popup 中与当前父级同名的无地址子菜单应保留", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .top-nav { position: relative; }
+        .nav-item { display: inline-block; padding: 8px 16px; }
+        .portal-menu { display: none; position: absolute; top: 44px; left: 16px; }
+        body:has(#calendar:hover) .portal-menu { display: block; }
+      </style>
+      <nav class="top-nav">
+        <ul role="menu">
+          <li id="calendar" class="nav-item pt-menu-submenu" role="menuitem"><span>我的日程</span></li>
+          <li class="nav-item pt-menu-submenu" role="menuitem"><span>营销管理</span></li>
+        </ul>
+      </nav>
+      <ul class="portal-menu" role="menu">
+        <li role="menuitem">我的日程</li>
+        <li role="menuitem">查询日程</li>
+      </ul>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.navPath === "我的日程/我的日程"));
+    assert.ok(rows.some((row) => row.navPath === "我的日程/查询日程"));
   } finally {
     await browser.close();
   }
@@ -511,6 +1373,72 @@ test("NavigationExtractor: 复用同一个 portal popup 时不会重复归属给
     assert.ok(rows.some((row) => row.navPath === "母菜单A/共享子菜单B"));
     assert.ok(!rows.some((row) => row.navPath === "母菜单B/共享子菜单A"));
     assert.ok(!rows.some((row) => row.navPath === "母菜单B/共享子菜单B"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 已可见但未认领的贴近弹层仍可归属当前 hover 分支", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .nav { display: flex; gap: 24px; }
+        .nav-item { padding: 8px 16px; }
+        .portal-menu { display: block; position: absolute; top: 44px; left: 16px; width: 180px; }
+      </style>
+      <nav class="top-nav">
+        <ul class="nav" role="menu">
+          <li class="nav-item pt-menu-submenu" role="menuitem"><span>母菜单</span></li>
+        </ul>
+      </nav>
+      <ul class="portal-menu" role="menu">
+        <li><a href="/existing-child">已可见子菜单</a></li>
+      </ul>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.navPath === "母菜单/已可见子菜单"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("NavigationExtractor: 前序残留弹层不应抢占当前 hover 分支", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <style>
+        .nav { display: flex; gap: 24px; }
+        .nav-item { padding: 8px 16px; }
+        .portal-menu { position: absolute; top: 44px; width: 180px; }
+        .stale-menu { display: none; left: 120px; }
+        .current-menu { display: none; left: 260px; }
+      </style>
+      <nav class="top-nav">
+        <ul class="nav" role="menu">
+          <li class="nav-item stale pt-menu-submenu" role="menuitem" onmouseenter="document.querySelector('.stale-menu').style.display = 'block'">
+            <span>前序母菜单</span>
+          </li>
+          <li class="nav-item current pt-menu-submenu" role="menuitem" onmouseenter="document.querySelector('.current-menu').style.display = 'block'">
+            <span>当前母菜单</span>
+          </li>
+        </ul>
+      </nav>
+      <ul class="portal-menu stale-menu" role="menu">
+        <li><a href="/stale-child">历史子菜单</a></li>
+      </ul>
+      <ul class="portal-menu current-menu" role="menu">
+        <li><a href="/current-child">当前子菜单</a></li>
+      </ul>
+    `);
+    const extractor = new NavigationExtractor();
+    const rows = await extractor.extract(page, systems[0], ".top-nav", { expandMenus: true });
+    assert.ok(rows.some((row) => row.navPath === "前序母菜单/历史子菜单"));
+    assert.ok(rows.some((row) => row.navPath === "当前母菜单/当前子菜单"));
+    assert.ok(!rows.some((row) => row.navPath === "当前母菜单/历史子菜单"));
   } finally {
     await browser.close();
   }
@@ -1108,6 +2036,53 @@ function rootCandidate(input: Partial<NavigationRootCandidate> & { index: number
     isScrollable: false,
     ...input
   };
+}
+
+function menuRecordLike(
+  navPath: string,
+  title: string,
+  level: number,
+  selector: string,
+  options: { expandable?: boolean; url?: string } = {}
+): MenuCandidate {
+  const parts = navPath.split("/");
+  return {
+    title,
+    navPath,
+    parentPath: parts.length > 1 ? parts.slice(0, -1).join("/") : null,
+    url: options.url ?? null,
+    selector,
+    level,
+    orderIndex: level,
+    confidence: 0.7,
+    source: "heuristic",
+    rawPayload: JSON.stringify({
+      className: options.expandable ? "submenu" : "",
+      role: "menuitem",
+      discovery: { action: "hover" }
+    })
+  };
+}
+
+function fakeBranchPage(events: string[] = []) {
+  return {
+    locator: (selector: string) => ({
+      first: () => ({
+        hover: async () => {
+          events.push(`hover:${selector}`);
+        },
+        focus: async () => {
+          events.push(`focus:${selector}`);
+        }
+      })
+    }),
+    waitForTimeout: async () => undefined,
+    keyboard: {
+      press: async (key: string) => {
+        events.push(`key:${key}`);
+      }
+    }
+  } as any;
 }
 
 test("HeuristicLlmAnalyzer.parseScanInstruction: 不硬编码区域词表", async () => {

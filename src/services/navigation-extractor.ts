@@ -10,6 +10,7 @@ import {
 import { SafetyPolicy } from "./safety-policy.js";
 import { scoreMatch } from "./text-match.js";
 import { BROWSER_ADDRESS_EXTRACTOR_SOURCE, BrowserAddressResult } from "./browser-address-extractor.js";
+import { BranchPrimaryNavSnapshot, MenuBranchTraverser } from "./menu-branch-traverser.js";
 
 const ROOT_SELECTOR =
   "nav, aside, header, main, [role='navigation'], [role='menu'], [role='menubar'], [role='tree'], [role='list'], ul, ol, .menu, .nav, .navbar, .sidebar, .sider, .ant-menu, .el-menu, .arco-menu, .layui-nav";
@@ -18,10 +19,11 @@ const CLICKABLE_SELECTOR =
 const EXPANDABLE_SELECTOR =
   ".ant-menu-submenu-title, .el-sub-menu__title, .arco-menu-inline-header, .layui-nav-item, [aria-haspopup='true'], [aria-expanded='false']";
 const MAX_ROOTS = 8;
-const MAX_EXPANDABLES = 80;
-const MAX_ITEMS = 300;
-const MAX_DEPTH = 5;
-const MAX_EXPAND_TRIGGERS = 80;
+const MAX_EXPANDABLES = 240;
+const MAX_ITEMS = 1000;
+const MAX_DEPTH = 8;
+const MAX_EXPAND_TRIGGERS = 240;
+const MAX_BRANCH_EXPAND_TRIGGERS = 80;
 const ENTRY_POPUP_WAIT_MS = 1200;
 
 export interface PageStateSnapshot {
@@ -46,19 +48,6 @@ export interface EntryNavigationResult {
 
 type SurfaceEvidence = NavigationSurface;
 type RelationEvidence = NavigationRelation;
-
-interface PrimaryNavItemSnapshot {
-  title: string;
-  selector: string;
-  identityKey: string;
-  orderIndex: number;
-}
-
-interface PrimaryNavSnapshot {
-  rootSelector: string | null;
-  rootIdentity: string | null;
-  items: PrimaryNavItemSnapshot[];
-}
 
 export class NavigationExtractor {
   constructor(private readonly safetyPolicy = new SafetyPolicy()) {}
@@ -290,7 +279,14 @@ export class NavigationExtractor {
     page: Page,
     system: SystemRecord,
     rootSelector?: string | null,
-    options: { expandMenus?: boolean; maxItems?: number; targetRegion?: TargetRegion } = {}
+    options: {
+      expandMenus?: boolean;
+      maxItems?: number;
+      maxDepth?: number;
+      maxExpandTriggers?: number;
+      maxBranchExpandTriggers?: number;
+      targetRegion?: TargetRegion;
+    } = {}
   ): Promise<MenuCandidate[]> {
     await this.ensureBrowserHelpers(page);
 
@@ -308,16 +304,20 @@ export class NavigationExtractor {
       null;
 
     const maxItems = Math.min(options.maxItems ?? MAX_ITEMS, MAX_ITEMS);
-    const baseCandidates = await this.collectVisibleMenuCandidates(page, selectedRoot, maxItems, MAX_DEPTH);
+    const maxDepth = Math.min(options.maxDepth ?? MAX_DEPTH, MAX_DEPTH);
+    const baseCandidates = this.disambiguateSiblingPaths(
+      await this.collectVisibleMenuCandidates(page, selectedRoot, maxItems, maxDepth)
+    );
     const expandedCandidates =
       options.expandMenus === false
         ? []
-        : await this.collectExpandedMenuCandidates(page, selectedRoot, baseCandidates, maxItems, MAX_DEPTH);
-    const candidates = this.dedupeCandidates([...baseCandidates, ...expandedCandidates]).slice(0, maxItems);
+        : await this.collectExpandedMenuCandidates(page, selectedRoot, baseCandidates, maxItems, maxDepth, {
+            maxExpandTriggers: options.maxExpandTriggers,
+            maxBranchExpandTriggers: options.maxBranchExpandTriggers
+          });
+    const candidates = this.dedupeCandidates(this.disambiguateSiblingPaths([...baseCandidates, ...expandedCandidates])).slice(0, maxItems);
 
-    return candidates
-      .filter((candidate) => !this.safetyPolicy.isDangerousText(candidate.title))
-      .filter((candidate) => this.matchesTargetRegion(candidate, options.targetRegion));
+    return candidates.filter((candidate) => this.matchesTargetRegion(candidate, options.targetRegion, maxDepth));
   }
 
   private async collectVisibleMenuCandidates(
@@ -373,7 +373,7 @@ export class NavigationExtractor {
 
         const ownText = (element: Element): string => {
           const clone = element.cloneNode(true) as Element;
-          clone.querySelectorAll("ul, ol, [role='menu']").forEach((child) => child.remove());
+          clone.querySelectorAll("ul, ol, [role='menu'], [role='menubar'], [role='list']").forEach((child) => child.remove());
           return textOf(clone) || textOf(element);
         };
 
@@ -440,6 +440,14 @@ export class NavigationExtractor {
           return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
         };
 
+        const stableClassName = (element: Element): string =>
+          Array.from(element.classList)
+            .filter((name) => !/(^|[-_])(active|selected|select|open|opened|current|focus|focused|hover|expanded)([-_]|$)/i.test(name))
+            .join(" ");
+
+        const childMenuCount = (element: Element): number =>
+          element.querySelectorAll("ul, ol, [role='menu'], [role='menubar'], [role='list']").length;
+
         const qualityOf = (element: Element, title: string, href: string | null, route: string | null): number => {
           const rect = element.getBoundingClientRect();
           const numericRatio = title.length ? Array.from(title).filter((char) => /\d/.test(char)).length / title.length : 0;
@@ -448,6 +456,12 @@ export class NavigationExtractor {
           const visibilityScore = rect.width > 0 && rect.height > 0 ? 6 : -20;
           const targetScore = href || route ? 4 : 0;
           return textScore + numericPenalty + visibilityScore + targetScore;
+        };
+
+        const isNoisyMenuElement = (element: Element, title: string, href: string | null, route: string | null): boolean => {
+          const compact = title.replace(/\s+/g, "");
+          if (!href && !route && /^\d{1,3}$/.test(compact)) return true;
+          return Boolean(element.closest(".slick-dots, .ant-carousel, [class*='carousel' i], [class*='pagination' i]"));
         };
 
         const fallbackRoot = document.body ?? document.documentElement;
@@ -473,6 +487,7 @@ export class NavigationExtractor {
             const address = extractAddress(element);
             const href = address.url;
             const route = address.route;
+            if (isNoisyMenuElement(element, title, href, route)) continue;
             const selector = cssPath(element);
             const key = `${navPath}|${href || route || selector}`;
             if (seen.has(key)) continue;
@@ -493,8 +508,12 @@ export class NavigationExtractor {
               rawPayload: JSON.stringify({
                 tag: element.tagName.toLowerCase(),
                 id: element.id || null,
-                className: element.className || null,
+                className: stableClassName(element) || null,
                 role: element.getAttribute("role"),
+                ariaHaspopup: element.getAttribute("aria-haspopup"),
+                ariaExpanded: element.getAttribute("aria-expanded"),
+                ariaControls: element.getAttribute("aria-controls"),
+                childMenuCount: childMenuCount(element),
                 onclick: element.getAttribute("onclick"),
                 href,
                 route,
@@ -526,99 +545,271 @@ export class NavigationExtractor {
     selectedRoot: string | null,
     baseCandidates: MenuCandidate[],
     maxItems: number,
+    maxDepth: number,
+    options: { maxExpandTriggers?: number; maxBranchExpandTriggers?: number } = {}
+  ): Promise<MenuCandidate[]> {
+    const traverser = new MenuBranchTraverser(
+      {
+        capturePageState: (targetPage) => this.capturePageState(targetPage),
+        visibleClickableKeys: (targetPage) => this.visibleClickableKeys(targetPage),
+        visibleMenuContainerKeys: (targetPage) => this.visibleMenuContainerKeys(targetPage),
+        closeTransientMenus: (targetPage) => this.closeTransientMenus(targetPage),
+        collectSubmenuCandidatesForTrigger: (input) =>
+          this.collectSubmenuCandidatesForTrigger(
+            input.page,
+            input.selectedRoot,
+            input.trigger,
+            input.triggerSelector,
+            input.beforeVisibleKeys,
+            input.beforeContainerKeys,
+            input.claimedSurfaceKeys,
+            input.primarySnapshot,
+            input.maxItems,
+            input.maxDepth
+          ),
+        collectNearbyVisibleMenuCandidates: (input) =>
+          this.collectNearbyVisibleMenuCandidates(
+            input.page,
+            input.selectedRoot,
+            input.trigger,
+            input.triggerSelector,
+            input.beforeVisibleKeys,
+            input.beforeContainerKeys,
+            input.claimedSurfaceKeys,
+            input.primarySnapshot,
+            input.maxItems,
+            input.maxDepth
+          )
+      },
+      {
+        maxExpandTriggers: Math.min(options.maxExpandTriggers ?? MAX_EXPAND_TRIGGERS, MAX_EXPAND_TRIGGERS),
+        maxBranchExpandTriggers: Math.min(options.maxBranchExpandTriggers ?? MAX_BRANCH_EXPAND_TRIGGERS, MAX_BRANCH_EXPAND_TRIGGERS),
+        safetyPolicy: this.safetyPolicy
+      }
+    );
+    const result = await traverser.traverse({
+      page,
+      selectedRoot,
+      baseCandidates,
+      maxItems,
+      maxDepth
+    });
+    return result.candidates;
+  }
+
+  private async collectNearbyVisibleMenuCandidates(
+    page: Page,
+    selectedRoot: string | null,
+    trigger: MenuCandidate,
+    triggerSelector: string,
+    beforeVisibleKeys: string[],
+    beforeContainerKeys: string[],
+    claimedSurfaceKeys: string[],
+    primarySnapshot: BranchPrimaryNavSnapshot,
+    maxItems: number,
     maxDepth: number
   ): Promise<MenuCandidate[]> {
-    const primarySnapshot = this.buildPrimaryNavSnapshot(selectedRoot, baseCandidates);
-    const triggers = baseCandidates
-      .filter((candidate) => candidate.selector && candidate.level === 1 && !this.safetyPolicy.isDangerousText(candidate.title))
-      .slice(0, MAX_EXPAND_TRIGGERS);
-    const rows: MenuCandidate[] = [];
-    const queue: MenuCandidate[] = [...triggers];
-    const processed = new Set<string>();
-    const claimedSurfaces = new Set<string>();
-    for (let queueIndex = 0; queueIndex < queue.length && rows.length < maxItems && processed.size < MAX_EXPAND_TRIGGERS; queueIndex += 1) {
-      const trigger = queue[queueIndex];
-      if (!trigger.selector || rows.length >= maxItems) break;
-      if (trigger.level >= maxDepth) continue;
-      const triggerIdentity = this.candidateIdentityKey(trigger);
-      if (processed.has(triggerIdentity)) continue;
-      await this.closeTransientMenus(page);
-      await this.restoreAncestorHoverChain(page, trigger, [...baseCandidates, ...rows]);
-      const triggerSelector = trigger.selector;
-      const locator = page.locator(triggerSelector).first();
-      const before = await this.capturePageState(page).catch(() => null);
-      const beforeVisibleKeys = await this.visibleClickableKeys(page).catch(() => []);
-      const beforeContainerKeys = await this.visibleMenuContainerKeys(page).catch(() => []);
-      await locator.hover({ timeout: 1200 }).catch(() => undefined);
-      await page.waitForTimeout(250);
-      const afterHover = await this.capturePageState(page).catch(() => null);
-      let expanded = await this.collectSubmenuCandidatesForTrigger(
-        page,
-        selectedRoot,
-        trigger,
+    return page.evaluate(
+      ({ configuredSelector, clickableSelector, triggerSelector, beforeVisibleKeys, beforeContainerKeys, claimedSurfaceKeys, primarySnapshot, parentNavPath, parentTitle, parentLevel, maxItems, maxDepth, addressExtractorSource }) => {
+        const extractAddress = eval(addressExtractorSource) as (element: Element) => BrowserAddressResult;
+        const cssPath = (element: Element): string => {
+          const parts: string[] = [];
+          let current: Element | null = element;
+          while (current && current !== document.body && parts.length < 8) {
+            const tag = current.tagName.toLowerCase();
+            if (current.id) {
+              parts.unshift(`${tag}#${CSS.escape(current.id)}`);
+              break;
+            }
+            const cls = Array.from(current.classList)
+              .slice(0, 2)
+              .map((name) => `.${CSS.escape(name)}`)
+              .join("");
+            const siblings = Array.from(current.parentElement?.children ?? []).filter(
+              (sibling) => sibling.tagName === current?.tagName
+            );
+            const nth = siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(current) + 1})` : "";
+            parts.unshift(`${tag}${cls}${nth}`);
+            current = current.parentElement;
+          }
+          return parts.join(" > ") || "body";
+        };
+
+        const textOf = (element: Element): string =>
+          (element.textContent || element.getAttribute("aria-label") || element.getAttribute("title") || "")
+            .replace(/\s+/g, " ")
+            .trim();
+
+        const ownText = (element: Element): string => {
+          const clone = element.cloneNode(true) as Element;
+          clone
+            .querySelectorAll("ul, ol, [role='menu'], [role='menubar'], [role='list'], [role='menuitem']")
+            .forEach((child) => child.remove());
+          return textOf(clone) || textOf(element);
+        };
+
+        const isVisible = (element: Element): boolean => {
+          const rect = element.getBoundingClientRect();
+          const style = window.getComputedStyle(element);
+          return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+        };
+
+        const stableClassName = (element: Element): string =>
+          Array.from(element.classList)
+            .filter((name) => !/(^|[-_])(active|selected|select|open|opened|current|focus|focused|hover|expanded)([-_]|$)/i.test(name))
+            .join(" ");
+
+        const childMenuCount = (element: Element): number =>
+          element.querySelectorAll("ul, ol, [role='menu'], [role='menubar'], [role='list']").length;
+
+        const anchor = document.querySelector(triggerSelector);
+        if (!anchor) return [];
+        const triggerElement = anchor as Element;
+        const root = configuredSelector ? document.querySelector(configuredSelector) : null;
+        const triggerRect = triggerElement.getBoundingClientRect();
+        const rootRect = root?.getBoundingClientRect() ?? triggerRect;
+        const parentParts = (parentNavPath ? parentNavPath.split("/") : []).filter(Boolean).slice(0, maxDepth - 1);
+        const beforeKeys = new Set(beforeVisibleKeys);
+        const beforeContainers = new Set(beforeContainerKeys);
+        const claimedSurfaces = new Set(claimedSurfaceKeys);
+        const rows: Array<{
+          title: string;
+          navPath: string;
+          parentPath: string | null;
+          url: string | null;
+          route: string | null;
+          selector: string | null;
+          level: number;
+          orderIndex: number;
+          confidence: number;
+          source: "heuristic";
+          rawPayload: string;
+          qualityScore: number;
+        }> = [];
+        const seen = new Set<string>();
+
+        const containerKey = (element: Element): string => [
+          cssPath(element),
+          element.tagName.toLowerCase(),
+          element.getAttribute("role") || "",
+          element.id || "",
+          Array.from(element.classList).slice(0, 4).join(".")
+        ].join("|");
+
+        const candidateContainers = Array.from(document.querySelectorAll("div, ul, ol, [role='menu'], [role='menubar'], [role='list']"))
+          .filter(isVisible)
+          .filter((container) => !beforeContainers.has(containerKey(container)))
+          .filter((container) => {
+            const rect = container.getBoundingClientRect();
+            const dx = Math.max(0, rect.left - triggerRect.right, triggerRect.left - rect.right);
+            const dy = Math.max(0, rect.top - triggerRect.bottom, triggerRect.top - rect.bottom);
+            return rect.top < rootRect.bottom + window.innerHeight * 0.55 && rect.left < triggerRect.right + window.innerWidth * 0.55 && dx < 420 && dy < 420;
+          });
+
+        const fallbackContainers = candidateContainers.length > 0 ? candidateContainers : [root ?? document.body].filter(Boolean) as Element[];
+        const elements = Array.from(
+          new Set(
+            fallbackContainers.flatMap((container) =>
+              Array.from(container.querySelectorAll(clickableSelector)).filter(isVisible)
+            )
+          )
+        );
+
+        const computeQuality = (element: Element, title: string, href: string | null, route: string | null): number => {
+          const rect = element.getBoundingClientRect();
+          const textScore = title.length <= 24 ? 10 : title.length <= 60 ? 2 : -10;
+          const visibilityScore = rect.width > 0 && rect.height > 0 ? 6 : -20;
+          const targetScore = href || route ? 4 : 0;
+          return textScore + visibilityScore + targetScore;
+        };
+
+        const isNoisyMenuElement = (element: Element, title: string, href: string | null, route: string | null): boolean => {
+          const compact = title.replace(/\s+/g, "");
+          if (!href && !route && /^\d{1,3}$/.test(compact)) return true;
+          return Boolean(element.closest(".slick-dots, .ant-carousel, [class*='carousel' i], [class*='pagination' i]"));
+        };
+
+        const isPrimaryNavLeak = (element: Element): boolean => {
+          const selector = cssPath(element);
+          return primarySnapshot.items.some((item) => selector === item.selector);
+        };
+
+        const elementKey = (element: Element): string => {
+          const href = element.getAttribute("href") || element.getAttribute("data-url") || element.getAttribute("data-route") || "";
+          const role = element.getAttribute("role") || "";
+          return [cssPath(element), textOf(element).slice(0, 80), href.slice(0, 120), element.tagName.toLowerCase(), role].join("|");
+        };
+
+        for (const element of elements) {
+          if (rows.length >= maxItems) break;
+          if (element === triggerElement) continue;
+          if (beforeKeys.has(elementKey(element))) continue;
+          if (isPrimaryNavLeak(element)) continue;
+          const title = ownText(element);
+          if (!title || title.length > 80) continue;
+          const address = extractAddress(element);
+          const href = address.url;
+          const route = address.route;
+          if (isNoisyMenuElement(element, title, href, route)) continue;
+          const selector = cssPath(element);
+          const parts = parentParts.concat(title).slice(-maxDepth);
+          const navPath = parts.join("/");
+          const currentParentPath = parts.length > 1 ? parts.slice(0, -1).join("/") : null;
+          const key = `${navPath}|${href || route || selector}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const qualityScore = computeQuality(element, title, href, route);
+          if (qualityScore <= -10) continue;
+          rows.push({
+            title,
+            navPath,
+            parentPath: currentParentPath,
+            url: href,
+            route: route && route !== href ? route : null,
+            selector,
+            level: Math.min(maxDepth, parentLevel + 1),
+            orderIndex: Array.from(element.parentElement?.children ?? []).indexOf(element),
+            confidence: href || route ? 0.62 : 0.5,
+            source: "heuristic",
+            rawPayload: JSON.stringify({
+              tag: element.tagName.toLowerCase(),
+              id: element.id || null,
+              className: stableClassName(element) || null,
+              role: element.getAttribute("role"),
+              ariaHaspopup: element.getAttribute("aria-haspopup"),
+              ariaExpanded: element.getAttribute("aria-expanded"),
+              ariaControls: element.getAttribute("aria-controls"),
+              childMenuCount: childMenuCount(element),
+              onclick: element.getAttribute("onclick"),
+              href,
+              route,
+              discovery: {
+                action: "nearby_scan",
+                parentTitle,
+                triggerSelector
+              }
+            }),
+            qualityScore
+          });
+        }
+        return rows.sort((a, b) => b.qualityScore - a.qualityScore).slice(0, maxItems);
+      },
+      {
+        configuredSelector: selectedRoot,
+        clickableSelector: CLICKABLE_SELECTOR,
         triggerSelector,
         beforeVisibleKeys,
         beforeContainerKeys,
-        [...claimedSurfaces],
+        claimedSurfaceKeys,
         primarySnapshot,
-        maxItems - rows.length,
-        maxDepth
-      );
-      if (expanded.length === 0 && before && afterHover && before.structureHash === afterHover.structureHash) {
-        await locator.focus({ timeout: 800 }).catch(() => undefined);
-        await page.waitForTimeout(150);
-        expanded = await this.collectSubmenuCandidatesForTrigger(
-          page,
-          selectedRoot,
-          trigger,
-          triggerSelector,
-          beforeVisibleKeys,
-          beforeContainerKeys,
-          [...claimedSurfaces],
-          primarySnapshot,
-          maxItems - rows.length,
-          maxDepth
-        );
+        parentNavPath: trigger.navPath,
+        parentTitle: trigger.title,
+        parentLevel: trigger.level,
+        maxItems,
+        maxDepth,
+        addressExtractorSource: BROWSER_ADDRESS_EXTRACTOR_SOURCE
       }
-      rows.push(...expanded);
-      for (const row of expanded) {
-        const claim = this.claimFromCandidate(row);
-        if (claim) {
-          claimedSurfaces.add(claim.key);
-        }
-        if (row.selector && row.level < maxDepth && this.isPotentialExpandableCandidate(row)) {
-          queue.push(row);
-        }
-      }
-      processed.add(triggerIdentity);
-    }
-    await page.keyboard.press("Escape").catch(() => undefined);
-    return rows;
-  }
-
-  private async restoreAncestorHoverChain(page: Page, trigger: MenuCandidate, candidates: MenuCandidate[]): Promise<void> {
-    const ancestorPaths = trigger.navPath
-      .split("/")
-      .slice(0, -1)
-      .map((_, index, parts) => parts.slice(0, index + 1).join("/"));
-    for (const navPath of ancestorPaths) {
-      const ancestor = candidates.find((candidate) => candidate.navPath === navPath && candidate.selector);
-      if (!ancestor?.selector) continue;
-      await page.locator(ancestor.selector).first().hover({ timeout: 900 }).catch(() => undefined);
-      await page.waitForTimeout(120).catch(() => undefined);
-    }
-  }
-
-  private isPotentialExpandableCandidate(candidate: MenuCandidate): boolean {
-    if (!candidate.selector || candidate.url || candidate.route) return false;
-    if (!candidate.rawPayload) return true;
-    try {
-      const payload = JSON.parse(candidate.rawPayload) as { className?: unknown; role?: unknown };
-      const className = typeof payload.className === "string" ? payload.className : "";
-      return /submenu|dropdown|expand/i.test(className) || payload.role === "menuitem";
-    } catch {
-      return true;
-    }
+    );
   }
 
   private async collectSubmenuCandidatesForTrigger(
@@ -629,12 +820,12 @@ export class NavigationExtractor {
     beforeVisibleKeys: string[],
     beforeContainerKeys: string[],
     claimedSurfaceKeys: string[],
-    primarySnapshot: PrimaryNavSnapshot,
+    primarySnapshot: BranchPrimaryNavSnapshot,
     maxItems: number,
     maxDepth: number
   ): Promise<MenuCandidate[]> {
     return page.evaluate(
-      ({ configuredSelector, clickableSelector, triggerSelector, beforeVisibleKeys, beforeContainerKeys, claimedSurfaceKeys, primarySnapshot, parentPath, parentTitle, parentLevel, maxItems, maxDepth, addressExtractorSource }) => {
+      ({ configuredSelector, clickableSelector, triggerSelector, beforeVisibleKeys, beforeContainerKeys, claimedSurfaceKeys, primarySnapshot, parentNavPath, parentTitle, parentLevel, maxItems, maxDepth, addressExtractorSource }) => {
         const extractAddress = eval(addressExtractorSource) as (element: Element) => BrowserAddressResult;
         type RawCandidate = {
           title: string;
@@ -678,23 +869,22 @@ export class NavigationExtractor {
             .replace(/\s+/g, " ")
             .trim();
 
+        const stableClassName = (element: Element): string =>
+          Array.from(element.classList)
+            .filter((name) => !/(^|[-_])(active|selected|select|open|opened|current|focus|focused|hover|expanded)([-_]|$)/i.test(name))
+            .join(" ");
+
         const elementKey = (element: Element): string => {
-          const rect = element.getBoundingClientRect();
           const href = element.getAttribute("href") || element.getAttribute("data-url") || element.getAttribute("data-route") || "";
-          return [
-            cssPath(element),
-            textOf(element).slice(0, 80),
-            href.slice(0, 120),
-            Math.round(rect.left),
-            Math.round(rect.top),
-            Math.round(rect.width),
-            Math.round(rect.height)
-          ].join("|");
+          const role = element.getAttribute("role") || "";
+          return [cssPath(element), textOf(element).slice(0, 80), href.slice(0, 120), element.tagName.toLowerCase(), role, stableClassName(element)].join("|");
         };
 
         const ownText = (element: Element): string => {
           const clone = element.cloneNode(true) as Element;
-          clone.querySelectorAll("ul, ol, [role='menu']").forEach((child) => child.remove());
+          clone
+            .querySelectorAll("ul, ol, [role='menu'], [role='menubar'], [role='list'], [role='menuitem']")
+            .forEach((child) => child.remove());
           return textOf(clone) || textOf(element);
         };
 
@@ -704,6 +894,9 @@ export class NavigationExtractor {
           return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
         };
 
+        const childMenuCount = (element: Element): number =>
+          element.querySelectorAll("ul, ol, [role='menu'], [role='menubar'], [role='list']").length;
+
         const qualityOf = (element: Element, title: string, href: string | null, route: string | null): number => {
           const rect = element.getBoundingClientRect();
           const numericRatio = title.length ? Array.from(title).filter((char) => /\d/.test(char)).length / title.length : 0;
@@ -712,6 +905,12 @@ export class NavigationExtractor {
           const visibilityScore = rect.width > 0 && rect.height > 0 ? 6 : -20;
           const targetScore = href || route ? 4 : 0;
           return textScore + numericPenalty + visibilityScore + targetScore;
+        };
+
+        const isNoisyMenuElement = (element: Element, title: string, href: string | null, route: string | null): boolean => {
+          const compact = title.replace(/\s+/g, "");
+          if (!href && !route && /^\d{1,3}$/.test(compact)) return true;
+          return Boolean(element.closest(".slick-dots, .ant-carousel, [class*='carousel' i], [class*='pagination' i]"));
         };
 
         const directOrder = (element: Element): number => {
@@ -725,7 +924,7 @@ export class NavigationExtractor {
             element.tagName.toLowerCase(),
             element.getAttribute("role") || "",
             element.id || "",
-            Array.from(element.classList).slice(0, 4).join(".")
+            stableClassName(element)
           ].join("|");
         };
 
@@ -767,7 +966,7 @@ export class NavigationExtractor {
         const root = configuredSelector ? document.querySelector(configuredSelector) : null;
         const triggerRect = triggerElement.getBoundingClientRect();
         const rootRect = root?.getBoundingClientRect() ?? triggerRect;
-        const parentParts = (parentPath ? parentPath.split("/") : []).concat(parentTitle).filter(Boolean).slice(0, maxDepth - 1);
+        const parentParts = (parentNavPath ? parentNavPath.split("/") : []).filter(Boolean).slice(0, maxDepth - 1);
         const rows: RawCandidate[] = [];
         const seen = new Set<string>();
         const beforeKeys = new Set(beforeVisibleKeys);
@@ -861,6 +1060,45 @@ export class NavigationExtractor {
           return value.replace(/\s+/g, " ").trim();
         };
 
+        const compactTitle = (value: string): string => normalizedTitle(value).replace(/\s+/g, "");
+
+        const commonPrefixLength = (left: string, right: string): number => {
+          const a = compactTitle(left);
+          const b = compactTitle(right);
+          const max = Math.min(a.length, b.length);
+          let count = 0;
+          while (count < max && a[count] === b[count]) count += 1;
+          return count;
+        };
+
+        const semanticAffinity = (container: Element): number => {
+          const parent = compactTitle(parentTitle);
+          if (!parent) return 0;
+          const itemTitles = Array.from(container.querySelectorAll(clickableSelector))
+            .filter(isVisible)
+            .map((element) => ownText(element))
+            .filter(Boolean)
+            .slice(0, 40);
+          if (itemTitles.length === 0) return 0;
+          const directHits = itemTitles.filter((title) => {
+            const compact = compactTitle(title);
+            return compact.includes(parent) || parent.includes(compact);
+          }).length;
+          const prefixHits = itemTitles.filter((title) => commonPrefixLength(parentTitle, title) >= Math.min(2, parent.length)).length;
+          return Math.min(1, (directHits * 1.5 + prefixHits) / Math.max(1, itemTitles.length));
+        };
+
+        const isOperationToolbar = (container: Element): boolean => {
+          const values: string[] = [];
+          let current: Element | null = container;
+          while (current && current !== document.body && values.length < 12) {
+            values.push(String(current.id || ""), String(current.getAttribute("class") || ""), String(current.getAttribute("role") || ""));
+            current = current.parentElement;
+          }
+          const signature = values.join(" ").toLowerCase();
+          return /\b(tool-?bar|optoolbar|action-?bar|operation|commands?)\b/.test(signature);
+        };
+
         const overlapRatio = (values: string[], knownValues: string[]): number => {
           const known = new Set(knownValues.map(normalizedTitle).filter(Boolean));
           const uniqueValues = Array.from(new Set(values.map(normalizedTitle).filter(Boolean)));
@@ -870,7 +1108,7 @@ export class NavigationExtractor {
         };
 
         const itemIdentityKey = (element: Element): string => {
-          return `${cssPath(element)}|${normalizedTitle(ownText(element))}`;
+          return `${cssPath(element)}|${normalizedTitle(ownText(element))}|${stableClassName(element)}`;
         };
 
         const isPrimaryNavEcho = (container: Element, surface: SurfaceEvidence): boolean => {
@@ -899,24 +1137,26 @@ export class NavigationExtractor {
 
         const isPrimaryNavLeak = (element: Element): boolean => {
           const identity = itemIdentityKey(element);
-          const title = normalizedTitle(ownText(element));
           return primarySnapshot.items.some((item) => {
             if (identity === item.identityKey || cssPath(element) === item.selector) return true;
-            if (title && title === normalizedTitle(item.title)) {
-              const rect = element.getBoundingClientRect();
-              return rect.top < 220;
-            }
             return false;
           });
         };
 
-        const isPrimaryNavTitle = (title: string): boolean => {
+        const isAddresslessPrimaryTitleEcho = (element: Element, title: string, href: string | null, route: string | null): boolean => {
+          if (href || route || childMenuCount(element) > 0) return false;
+          const className = stableClassName(element);
+          if (/submenu|dropdown|expand|has-children|parent/i.test(className)) return false;
+          if (element.getAttribute("aria-haspopup") || element.getAttribute("aria-expanded") || element.getAttribute("aria-controls")) return false;
           const normalized = normalizedTitle(title);
-          return Boolean(normalized) && primarySnapshot.items.some((item) => normalized === normalizedTitle(item.title));
+          if (!normalized || normalized === normalizedTitle(parentTitle)) return false;
+          if (!primarySnapshot.items.some((item) => normalizedTitle(item.title) === normalized)) return false;
+          const surfaceRelation = surfaceByElement.get(element);
+          const relationTypes = surfaceRelation?.relation.relationTypes ?? [];
+          return relationTypes.includes("interaction_revealed") || relationTypes.includes("geometry_related");
         };
         const containers = Array.from(document.querySelectorAll("ul, ol, [role='menu'], [role='menubar'], [role='list']"))
           .filter(isVisible)
-          .filter((container) => !beforeContainers.has(containerKey(container)))
           .map((container) => {
             const rect = container.getBoundingClientRect();
             const text = textOf(container).replace(/\s+/g, "");
@@ -928,19 +1168,31 @@ export class NavigationExtractor {
             const relation = relationFor(container);
             const contentSignature = surfaceContentSignature(container);
             const surface = surfaceFor(container, relation, contentSignature);
+            const semanticScore = semanticAffinity(container);
             relation.childSurfaceId = surface.id;
             const primaryNavEcho = isPrimaryNavEcho(container, surface);
             const alreadyClaimed = claimedSurfaces.has(contentSignature);
+            const existedBefore = beforeContainers.has(containerKey(container));
+            const operationToolbar = isOperationToolbar(container);
+            const strongCurrentRelation =
+              relation.evidence.domContainment >= 0.5 ||
+              relation.evidence.ariaEvidence >= 0.3 ||
+              relation.evidence.geometryEvidence >= 0.55;
+            const strongExistingRelation =
+              relation.evidence.domContainment >= 0.5 ||
+              relation.evidence.ariaEvidence >= 0.3 ||
+              (relation.evidence.geometryEvidence >= 0.55 && !operationToolbar);
             const eligible =
               clickableCount > 0 &&
-              clickableCount <= 80 &&
-              text.length <= 500 &&
+              clickableCount <= 240 &&
+              text.length <= 1200 &&
               (descendantOfTriggerParent || outsideRoot || belowOrAdjacentToRoot) &&
               rect.top < rootRect.bottom + window.innerHeight * 0.55 &&
               rect.left < triggerRect.right + window.innerWidth * 0.55 &&
-              relation.score >= 0.38 &&
+              (relation.score >= 0.38 || (existedBefore && strongExistingRelation)) &&
               !primaryNavEcho &&
-              !alreadyClaimed;
+              !alreadyClaimed &&
+              (!existedBefore || strongExistingRelation);
             const dx = Math.max(0, rect.left - triggerRect.right, triggerRect.left - rect.right);
             const dy = Math.max(0, rect.top - triggerRect.bottom, triggerRect.top - rect.bottom);
             return {
@@ -950,6 +1202,7 @@ export class NavigationExtractor {
               eligible,
               score:
                 relation.score * 100 +
+                semanticScore * 18 +
                 (descendantOfTriggerParent ? 80 : 0) +
                 (outsideRoot ? 30 : 0) +
                 (belowOrAdjacentToRoot ? 20 : 0) -
@@ -976,16 +1229,22 @@ export class NavigationExtractor {
         for (const element of elements) {
           if (rows.length >= maxItems) break;
           if (element === trigger) continue;
-          if (beforeKeys.has(elementKey(element))) continue;
           if (isPrimaryNavLeak(element)) continue;
           const title = ownText(element);
-          if (!title || title === parentTitle || title.length > 80) continue;
+          if (!title || title.length > 80) continue;
           const address = extractAddress(element);
           const href = address.url;
           const route = address.route;
-          if (!href && !route && isPrimaryNavTitle(title)) continue;
+          if (isNoisyMenuElement(element, title, href, route)) continue;
+          if (isAddresslessPrimaryTitleEcho(element, title, href, route)) continue;
           const selector = cssPath(element);
           const surfaceRelation = surfaceByElement.get(element);
+          const relationTypes = surfaceRelation?.relation.relationTypes ?? [];
+          const allowExistingVisibleElement =
+            relationTypes.includes("dom_descendant") ||
+            relationTypes.includes("aria_controlled") ||
+            (surfaceRelation?.relation.evidence.geometryEvidence ?? 0) >= 0.55;
+          if (beforeKeys.has(elementKey(element)) && !allowExistingVisibleElement) continue;
           const parts = parentParts.concat(title).slice(-maxDepth);
           const navPath = parts.join("/");
           const currentParentPath = parts.length > 1 ? parts.slice(0, -1).join("/") : null;
@@ -1008,8 +1267,12 @@ export class NavigationExtractor {
             rawPayload: JSON.stringify({
               tag: element.tagName.toLowerCase(),
               id: element.id || null,
-              className: element.className || null,
+              className: stableClassName(element) || null,
               role: element.getAttribute("role"),
+              ariaHaspopup: element.getAttribute("aria-haspopup"),
+              ariaExpanded: element.getAttribute("aria-expanded"),
+              ariaControls: element.getAttribute("aria-controls"),
+              childMenuCount: childMenuCount(element),
               onclick: element.getAttribute("onclick"),
               href,
               route,
@@ -1035,7 +1298,7 @@ export class NavigationExtractor {
         beforeVisibleKeys,
         beforeContainerKeys,
         primarySnapshot,
-        parentPath: trigger.parentPath ?? null,
+        parentNavPath: trigger.navPath,
         parentTitle: trigger.title,
         parentLevel: trigger.level,
         claimedSurfaceKeys,
@@ -1083,21 +1346,15 @@ export class NavigationExtractor {
         return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
       };
 
+      const elementKey = (element: Element): string => {
+        const href = element.getAttribute("href") || element.getAttribute("data-url") || element.getAttribute("data-route") || "";
+        const role = element.getAttribute("role") || "";
+        return [cssPath(element), textOf(element).slice(0, 80), href.slice(0, 120), element.tagName.toLowerCase(), role].join("|");
+      };
+
       return Array.from(document.querySelectorAll(clickableSelector))
         .filter(isVisible)
-        .map((element) => {
-          const rect = element.getBoundingClientRect();
-          const href = element.getAttribute("href") || element.getAttribute("data-url") || element.getAttribute("data-route") || "";
-          return [
-            cssPath(element),
-            textOf(element).slice(0, 80),
-            href.slice(0, 120),
-            Math.round(rect.left),
-            Math.round(rect.top),
-            Math.round(rect.width),
-            Math.round(rect.height)
-          ].join("|");
-        });
+        .map((element) => elementKey(element));
     }, CLICKABLE_SELECTOR);
   }
 
@@ -1162,49 +1419,6 @@ export class NavigationExtractor {
     }, CLICKABLE_SELECTOR);
   }
 
-  private buildPrimaryNavSnapshot(selectedRoot: string | null, baseCandidates: MenuCandidate[]): PrimaryNavSnapshot {
-    const items = baseCandidates
-      .filter((candidate) => candidate.selector && candidate.level === 1)
-      .map((candidate) => ({
-        title: candidate.title,
-        selector: candidate.selector as string,
-        identityKey: this.candidateIdentityKey(candidate),
-        orderIndex: candidate.orderIndex ?? 0
-      }))
-      .sort((a, b) => a.orderIndex - b.orderIndex);
-    return {
-      rootSelector: selectedRoot,
-      rootIdentity: selectedRoot ? `root|${selectedRoot}` : null,
-      items
-    };
-  }
-
-  private claimFromCandidate(candidate: MenuCandidate): { key: string; score: number } | null {
-    if (!candidate.rawPayload) {
-      return null;
-    }
-    try {
-      const payload = JSON.parse(candidate.rawPayload) as {
-        discovery?: {
-          surface?: { contentSignature?: unknown } | null;
-          relation?: { score?: unknown } | null;
-        };
-      };
-      const key = payload.discovery?.surface?.contentSignature;
-      if (typeof key !== "string" || !key) {
-        return null;
-      }
-      const score = typeof payload.discovery?.relation?.score === "number" ? payload.discovery.relation.score : candidate.confidence;
-      return { key, score };
-    } catch {
-      return null;
-    }
-  }
-
-  private candidateIdentityKey(candidate: Pick<MenuCandidate, "title" | "selector">): string {
-    return `${candidate.selector ?? ""}|${candidate.title.replace(/\s+/g, " ").trim()}`;
-  }
-
   private dedupeCandidates(candidates: MenuCandidate[]): MenuCandidate[] {
     const byPath = new Map<string, MenuCandidate>();
     for (const candidate of candidates) {
@@ -1216,6 +1430,63 @@ export class NavigationExtractor {
     return [...byPath.values()].sort(
       (a, b) => a.level - b.level || (a.orderIndex ?? 0) - (b.orderIndex ?? 0) || b.confidence - a.confidence
     );
+  }
+
+  private disambiguateSiblingPaths(candidates: MenuCandidate[]): MenuCandidate[] {
+    const output = new Map<number, MenuCandidate>();
+    const pathMap = new Map<string, string>();
+    const siblingGroups = new Map<string, { nextCount: number; segmentByElement: Map<string, string> }>();
+    const indexed = candidates.map((candidate, index) => ({ candidate, index }));
+
+    indexed.sort(
+      (a, b) =>
+        a.candidate.level - b.candidate.level ||
+        (a.candidate.parentPath ?? "").localeCompare(b.candidate.parentPath ?? "") ||
+        (a.candidate.orderIndex ?? 0) - (b.candidate.orderIndex ?? 0) ||
+        a.index - b.index
+    );
+
+    for (const { candidate, index } of indexed) {
+      const originalParentPath = candidate.parentPath ?? null;
+      const parentPath = originalParentPath ? pathMap.get(originalParentPath) ?? originalParentPath : null;
+      const siblingKey = `${parentPath ?? ""}\u0000${candidate.title.replace(/\s+/g, " ").trim()}`;
+      const group = siblingGroups.get(siblingKey) ?? { nextCount: 1, segmentByElement: new Map<string, string>() };
+      siblingGroups.set(siblingKey, group);
+      const elementKey = this.disambiguationElementKey(candidate);
+      let segment = elementKey ? group.segmentByElement.get(elementKey) : undefined;
+      if (!segment) {
+        const count = group.nextCount++;
+        segment = count === 1 ? candidate.title : `${candidate.title}[${count}]`;
+        if (elementKey) {
+          group.segmentByElement.set(elementKey, segment);
+        }
+      }
+      const navPath = parentPath ? `${parentPath}/${segment}` : segment;
+      const nextCandidate = navPath === candidate.navPath && parentPath === (candidate.parentPath ?? null)
+        ? candidate
+        : {
+            ...candidate,
+            navPath,
+            parentPath
+          };
+      if (!pathMap.has(candidate.navPath)) {
+        pathMap.set(candidate.navPath, navPath);
+      }
+      output.set(index, nextCandidate);
+    }
+
+    return candidates.map((_, index) => output.get(index) ?? candidates[index]);
+  }
+
+  private disambiguationElementKey(candidate: MenuCandidate): string | null {
+    const normalizedTitle = candidate.title.replace(/\s+/g, " ").trim();
+    if (candidate.selector) {
+      return `selector:${candidate.selector}\u0000${normalizedTitle}`;
+    }
+    if (candidate.orderIndex !== undefined) {
+      return `order:${candidate.orderIndex}\u0000${normalizedTitle}`;
+    }
+    return null;
   }
 
   private rankCandidate(candidate: MenuCandidate): number {
@@ -1297,14 +1568,11 @@ export class NavigationExtractor {
     return itemScore + textScore + roleScore + layoutScore + locationScore + bodyPenalty + areaPenalty + overflowPenalty + regionScore + (hint ? scoreMatch(hint, candidate.textSample) * 8 : 0);
   }
 
-  private matchesTargetRegion(candidate: MenuCandidate, targetRegion?: TargetRegion): boolean {
+  private matchesTargetRegion(candidate: MenuCandidate, targetRegion?: TargetRegion, maxDepth = MAX_DEPTH): boolean {
     if (!targetRegion || targetRegion === "all_visible") {
       return true;
     }
     const text = `${candidate.title} ${candidate.navPath}`;
-    if (this.safetyPolicy.isDangerousText(text)) {
-      return false;
-    }
     if (this.isStructurallyNoisyText(text)) {
       return false;
     }
@@ -1312,10 +1580,10 @@ export class NavigationExtractor {
       return candidate.level <= 2 && candidate.title.length <= 30;
     }
     if (targetRegion === "top_nav") {
-      return candidate.level <= 2 && candidate.title.length <= 40;
+      return candidate.level <= maxDepth && candidate.title.length <= 40;
     }
     if (targetRegion === "side_nav" || targetRegion === "main_menu") {
-      return candidate.level <= 4 && candidate.title.length <= 60;
+      return candidate.level <= maxDepth && candidate.title.length <= 60;
     }
     return true;
   }
