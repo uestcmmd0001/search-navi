@@ -8,6 +8,7 @@ import { buildMenuTree, SystemStore } from "../src/services/system-store.js";
 import { NavigationExtractor } from "../src/services/navigation-extractor.js";
 import { MenuBranchTraverser } from "../src/services/menu-branch-traverser.js";
 import { NavigationScanService } from "../src/services/navigation-scan-service.js";
+import { BrowserRunner } from "../src/services/browser-runner.js";
 import { UrlVerifier } from "../src/services/url-verifier.js";
 import { LoginHandler } from "../src/services/login-handler.js";
 import { BROWSER_ADDRESS_EXTRACTOR_SOURCE } from "../src/services/browser-address-extractor.js";
@@ -383,6 +384,38 @@ test("MenuBranchTraverser: 有地址但带展开证据的节点仍应继续递�
   assert.ok(result.candidates.some((candidate) => candidate.navPath === "一级A/二级A/三级A"));
 });
 
+test("MenuBranchTraverser: hover 前应先把触发项滚入可交互区域", async () => {
+  const events: string[] = [];
+  const traverser = new MenuBranchTraverser(
+    {
+      capturePageState: async () => ({ structureHash: "same" }),
+      visibleClickableKeys: async () => [],
+      visibleMenuContainerKeys: async () => [],
+      closeTransientMenus: async () => undefined,
+      collectSubmenuCandidatesForTrigger: async ({ trigger }) => {
+        events.push(`submenu:${trigger.title}`);
+        return [];
+      },
+      collectNearbyVisibleMenuCandidates: async () => []
+    },
+    { maxExpandTriggers: 8 }
+  );
+
+  await traverser.traverse({
+    page: fakeBranchPage(events),
+    selectedRoot: ".top-nav",
+    baseCandidates: [menuRecordLike("横向溢出一级", "横向溢出一级", 1, "#far-right", { expandable: true })],
+    maxItems: 10,
+    maxDepth: 4
+  });
+
+  const scrollIndex = events.indexOf("scroll:#far-right");
+  const hoverIndex = events.indexOf("hover:#far-right");
+  assert.ok(scrollIndex >= 0, "trigger should be scrolled into view before hover");
+  assert.ok(hoverIndex >= 0, "trigger should still be hovered");
+  assert.ok(scrollIndex < hoverIndex, "scroll should happen before hover");
+});
+
 test("MenuBranchTraverser: nearby fallback 不应把已知菜单元素重新挂到当前父级", async () => {
   const traverser = new MenuBranchTraverser(
     {
@@ -565,6 +598,25 @@ test("LoginHandler: SSO 跳转稳定后再填写账号密码", async () => {
   }
 
   assert.deepEqual(events, ["wait:domcontentloaded", "username:user1", "password:pass1", "wait:networkidle", "click"]);
+});
+
+test("BrowserRunner: 导航采集使用宽桌面视口以覆盖横向溢出菜单", async () => {
+  const session = await new BrowserRunner().open({
+    id: 1,
+    name: "wide viewport",
+    code: "wide_viewport",
+    baseUrl: "data:text/html,<html><body>ok</body></html>",
+    loginType: "none",
+    createdAt: "",
+    updatedAt: ""
+  });
+  try {
+    const viewport = session.page.viewportSize();
+    assert.ok((viewport?.width ?? 0) >= 1920, `viewport width should be >= 1920, got ${viewport?.width}`);
+    assert.ok((viewport?.height ?? 0) >= 1000, `viewport height should be >= 1000, got ${viewport?.height}`);
+  } finally {
+    await session.close();
+  }
 });
 
 test("NavigationExtractor: 生成 navPath 和 parentPath", async () => {
@@ -2068,6 +2120,9 @@ function fakeBranchPage(events: string[] = []) {
   return {
     locator: (selector: string) => ({
       first: () => ({
+        scrollIntoViewIfNeeded: async () => {
+          events.push(`scroll:${selector}`);
+        },
         hover: async () => {
           events.push(`hover:${selector}`);
         },
@@ -2319,6 +2374,138 @@ test("NavigationScanService: 入口点击后无状态变化时失败且不落库
   assert.match(result.status === "failed" ? result.reason : "", /did not produce a verifiable page change/);
   assert.equal(rootCandidatesCalled, false);
   assert.equal(upsertCalled, false);
+});
+
+test("NavigationScanService: 首次提取为空时等待后重试一次", async () => {
+  const system = systems[0];
+  let extractCalls = 0;
+  let savedCandidates: MenuCandidate[] = [];
+  const scanner = new NavigationScanService(
+    {
+      listSystems: () => [system],
+      getSystemById: () => system,
+      createScanRun: () => ({ id: 105, systemId: system.id, status: "running", startedAt: "" }),
+      getScanRun: () => ({ id: 105, systemId: system.id, status: "running", startedAt: "" }),
+      finishScanRun: () => undefined,
+      upsertMenus: (_systemId: number, items: MenuCandidate[]) => {
+        savedCandidates = items;
+        return items.map((item, index) =>
+          menuRecord({
+            ...item,
+            id: index + 1,
+            title: item.title,
+            navPath: item.navPath,
+            level: item.level
+          })
+        );
+      },
+      addAlias: () => undefined
+    } as any,
+    {
+      open: async () => ({
+        page: { waitForLoadState: async () => undefined, waitForTimeout: async () => undefined } as any,
+        close: async () => undefined
+      })
+    } as any,
+    { loginIfNeeded: async () => undefined } as any,
+    {
+      getRootCandidates: async () => [
+        rootCandidate({
+          index: 0,
+          selector: ".top-nav",
+          textSample: "一级",
+          itemCount: 1,
+          visibleItemCount: 1,
+          locationHint: "top",
+          layoutHint: "horizontal",
+          roleHint: "menu"
+        })
+      ],
+      chooseRegionRoot: () => ({ selector: ".top-nav" }),
+      chooseHeuristicRoot: () => ({ selector: ".top-nav" }),
+      extract: async () => {
+        extractCalls += 1;
+        return extractCalls === 1 ? [] : [menuRecordLike("一级", "一级", 1, "#root")];
+      }
+    } as any,
+    {} as any,
+    {
+      parseScanInstruction: async () => ({
+        systemId: system.id,
+        systemName: system.name,
+        entryText: null,
+        targetNavigation: "navigation",
+        targetRegion: "top_nav",
+        intent: "scan_navigation",
+        source: "llm"
+      }),
+      chooseNavigationRoot: async () => null,
+      generateAliases: async () => [],
+      rerankMenus: async (_target: string, items: MenuCandidate[]) => items
+    } as any
+  );
+
+  const result = await scanner.scanNavigation("scan", { targetRegion: "top_nav", verify: false });
+  assert.equal(result.status, "success");
+  assert.equal(extractCalls, 2);
+  assert.deepEqual(savedCandidates.map((candidate) => candidate.navPath), ["一级"]);
+});
+
+test("NavigationScanService: 提取为空失败时返回 rootCandidates 便于诊断", async () => {
+  const system = systems[0];
+  const scanner = new NavigationScanService(
+    {
+      listSystems: () => [system],
+      getSystemById: () => system,
+      createScanRun: () => ({ id: 106, systemId: system.id, status: "running", startedAt: "" }),
+      finishScanRun: () => undefined,
+      upsertMenus: () => [],
+      addAlias: () => undefined
+    } as any,
+    {
+      open: async () => ({
+        page: { waitForLoadState: async () => undefined, waitForTimeout: async () => undefined } as any,
+        close: async () => undefined
+      })
+    } as any,
+    { loginIfNeeded: async () => undefined } as any,
+    {
+      getRootCandidates: async () => [
+        rootCandidate({
+          index: 0,
+          selector: ".top-nav",
+          textSample: "一级",
+          itemCount: 1,
+          visibleItemCount: 1,
+          locationHint: "top",
+          layoutHint: "horizontal",
+          roleHint: "menu"
+        })
+      ],
+      chooseRegionRoot: () => ({ selector: ".top-nav" }),
+      chooseHeuristicRoot: () => ({ selector: ".top-nav" }),
+      extract: async () => []
+    } as any,
+    {} as any,
+    {
+      parseScanInstruction: async () => ({
+        systemId: system.id,
+        systemName: system.name,
+        entryText: null,
+        targetNavigation: "navigation",
+        targetRegion: "top_nav",
+        intent: "scan_navigation",
+        source: "llm"
+      }),
+      chooseNavigationRoot: async () => null,
+      generateAliases: async () => [],
+      rerankMenus: async (_target: string, items: MenuCandidate[]) => items
+    } as any
+  );
+
+  const result = await scanner.scanNavigation("scan", { targetRegion: "top_nav", debugRoots: true });
+  assert.equal(result.status, "failed");
+  assert.equal(result.status === "failed" ? result.rootCandidates?.[0]?.selector : null, ".top-nav");
 });
 
 test("NavigationScanService: 地址验证优先验证叶子子菜单并保留地址证据", async () => {

@@ -173,7 +173,7 @@ export class MenuBranchTraverser {
     const before = await this.delegate.capturePageState(input.page).catch(() => null);
     const beforeVisibleKeys = await this.delegate.visibleClickableKeys(input.page).catch(() => []);
     const beforeContainerKeys = await this.delegate.visibleMenuContainerKeys(input.page).catch(() => []);
-    await locator.hover({ timeout: 1200 }).catch(() => undefined);
+    await this.hoverInteractable(locator, 1200);
     await input.page.waitForTimeout(250);
     const afterHover = await this.delegate.capturePageState(input.page).catch(() => null);
 
@@ -298,9 +298,14 @@ export class MenuBranchTraverser {
     for (const navPath of ancestorPaths) {
       const ancestor = candidates.find((candidate) => candidate.navPath === navPath && candidate.selector);
       if (!ancestor?.selector) continue;
-      await page.locator(ancestor.selector).first().hover({ timeout: 900 }).catch(() => undefined);
+      await this.hoverInteractable(page.locator(ancestor.selector).first(), 900);
       await page.waitForTimeout(120).catch(() => undefined);
     }
+  }
+
+  private async hoverInteractable(locator: ReturnType<Page["locator"]>, timeout: number): Promise<void> {
+    await locator.scrollIntoViewIfNeeded({ timeout }).catch(() => undefined);
+    await locator.hover({ timeout }).catch(() => undefined);
   }
 
   private buildPrimaryNavSnapshot(selectedRoot: string | null, baseCandidates: MenuCandidate[]): BranchPrimaryNavSnapshot {

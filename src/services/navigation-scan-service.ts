@@ -174,17 +174,23 @@ export class NavigationScanService {
       };
     }
 
-    const candidates = await this.navigationExtractor.extract(pageForScan, system, selectedRoot, {
-      expandMenus: options.expandMenus ?? (options.verify !== false && options.scanMode !== "snapshot"),
-      maxItems: options.maxItems ?? (options.verify === false || options.scanMode === "snapshot" ? 80 : undefined),
-      maxDepth: options.maxDepth,
-      maxExpandTriggers: options.maxExpandTriggers,
-      maxBranchExpandTriggers: options.maxBranchExpandTriggers,
-      targetRegion: effectiveRegion
-    });
+    let candidates = await this.extractNavigationCandidates(pageForScan, system, selectedRoot, options, effectiveRegion);
+    if (candidates.length === 0) {
+      await pageForScan.waitForLoadState("domcontentloaded", { timeout: 5000 }).catch(() => undefined);
+      await pageForScan.waitForTimeout(800).catch(() => undefined);
+      candidates = await this.extractNavigationCandidates(pageForScan, system, selectedRoot, options, effectiveRegion);
+    }
     if (candidates.length === 0) {
       this.store.finishScanRun(scanRunId, "failed", "no navigation candidates extracted");
-      return { status: "failed", intent, scanRunId, reason: "未抓取到导航菜单候选" };
+      return {
+        status: "failed",
+        intent,
+        scanRunId,
+        reason: "未抓取到导航菜单候选",
+        effectiveRegion: effectiveRegion ?? null,
+        ...(entryResult ? { entryResult: this.sanitizeEntryResult(entryResult) } : {}),
+        ...(options.debugRoots ? { rootCandidates: this.sanitizeRootCandidates(rootCandidates) } : {})
+      };
     }
 
     const verified =
@@ -222,6 +228,23 @@ export class NavigationScanService {
       menus: saved,
       savedCount: saved.length
     };
+  }
+
+  private async extractNavigationCandidates(
+    pageForScan: BrowserSession["page"],
+    system: NonNullable<ReturnType<SystemStore["getSystemById"]>>,
+    selectedRoot: string | null,
+    options: NavigationScanOptions,
+    effectiveRegion: TargetRegion | undefined
+  ): Promise<MenuCandidate[]> {
+    return this.navigationExtractor.extract(pageForScan, system, selectedRoot, {
+      expandMenus: options.expandMenus ?? (options.verify !== false && options.scanMode !== "snapshot"),
+      maxItems: options.maxItems ?? (options.verify === false || options.scanMode === "snapshot" ? 80 : undefined),
+      maxDepth: options.maxDepth,
+      maxExpandTriggers: options.maxExpandTriggers,
+      maxBranchExpandTriggers: options.maxBranchExpandTriggers,
+      targetRegion: effectiveRegion
+    });
   }
 
   private requiresRegionRoot(region?: TargetRegion): boolean {

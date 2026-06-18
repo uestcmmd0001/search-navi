@@ -4,6 +4,7 @@ import { SystemRecord } from "../types/domain.js";
 
 const BROWSER_LAUNCH_TIMEOUT_MS = 8000;
 const PAGE_GOTO_TIMEOUT_MS = 20000;
+const NAVIGATION_CAPTURE_VIEWPORT = { width: 1920, height: 1080 };
 
 export interface BrowserSession {
   page: Page;
@@ -13,7 +14,7 @@ export interface BrowserSession {
 export class BrowserRunner {
   async open(system: SystemRecord): Promise<BrowserSession> {
     const browser = await this.launchBrowser();
-    const context = await browser.newContext();
+    const context = await browser.newContext({ viewport: NAVIGATION_CAPTURE_VIEWPORT });
     const page = await context.newPage();
     await page.goto(system.loginUrl || system.baseUrl, {
       waitUntil: "domcontentloaded",

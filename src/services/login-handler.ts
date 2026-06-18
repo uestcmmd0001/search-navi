@@ -17,6 +17,8 @@ export class LoginHandler {
       throw new Error("Missing username/password env values for password login.");
     }
 
+    await page.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => undefined);
+
     const usernameInput = page
       .locator(
         [
